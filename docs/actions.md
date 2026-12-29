@@ -251,6 +251,17 @@ deterministically from ordered translation entries; it does not call a
 translation model. Submit through the live-supported `library.import.prepare`
 or `library.update_lyrics` contract. The write follows the live execution policy.
 
+For existing embedded lyrics, `library.read` with `lyrics_text` returns the
+selected exact text, its tag label in `lyrics.source`, its UTF-8 SHA-256 in
+`lyrics.sha256`, and the selectable `lyrics.choices`. `lyrics_summary` exposes
+the same identity without the body. A library-file lyric reference can use
+the returned source tag and digest as `tag` and `expected_sha256` together.
+Distinct textual alternatives without a selector are ambiguous, not silently
+interchangeable. MP3 USLT and recognized TXXX lyric-text aliases are included;
+credits, URLs and non-text SYLT data are not treated as text. A requested MP3
+lyric replacement updates USLT and existing recognized TXXX lyric-text aliases,
+preserving unrelated tags. Reads never rewrite existing files.
+
 Canonical metadata comes from a succeeded metadata operation, not filenames,
 model knowledge, or a mixture of releases. Update only fields in the approved
 preview. For masked lyrics, resolve every remaining mask through the documented
@@ -266,10 +277,13 @@ through `library.update_metadata` and its existing approval preview.
 
 ## Projection And Failure Semantics
 
-Default operation responses summarize large lyrics, images, transcripts, and raw
-provider payloads. Full values are available only through an authenticated
-`?full=true` request and follow ledger retention rules. Secrets, credentials,
-and authenticated URLs never appear in input or output.
+Default authenticated evidence responses preserve complete `canonical_lrc` and
+available `translated_lrc` from `lyrics.fetch`, and explicitly requested
+`lyrics.text` from `library.read`. These do not require a second `full=true`
+request. Other large values, such as image payloads, transcripts and raw
+provider payloads, can be summarized; expanded retained values follow the
+authenticated full-view and ledger retention rules. Secrets, credentials, and
+authenticated URLs never appear in input or output.
 
 - `failed`: no uncertain side effect remains.
 - `uncertain`: a non-repeatable action may have side effects; inspect the

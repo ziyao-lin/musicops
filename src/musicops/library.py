@@ -102,6 +102,11 @@ _TAG_ALIASES_FALLBACK = {
 }
 
 _LYRICS_KEYS = ("lyrics", "LYRICS", "unsyncedlyrics", "\xa9lyr")
+# Recognize lyric-bearing text fields, not lyricist credits or URLs.
+_LYRICS_TEXT_ALIASES = frozenset({
+    "lyrics", "unsyncedlyrics", "unsynchronizedlyrics", "syncedlyrics",
+    "synchronizedlyrics", "timedlyrics", "lrc",
+})
 _CENSORED_MARKER_RE = re.compile(r"(?<!\*)\*{2,}(?!\*)")
 _TIMESTAMP_RE = re.compile(r"^\s*(\[[0-9:.]+\])")
 _AUDIO_SUFFIXES = {"mp3", "flac", "m4a", "aac", "ogg", "opus", "wav"}
@@ -936,7 +941,10 @@ class LibraryInspector:
                     )),
                 }
         wants_lyrics = bool(requested & {"lyrics_summary", "lyrics_text"})
-        lyrics_text, lyrics_source = _extract_lyrics(tags, warnings=warnings) if wants_lyrics else ("", "")
+        choices = _lyrics_tag_values(tags, warnings=warnings) if wants_lyrics else []
+        lyrics_source, lyrics_text = next(
+            ((label, text) for label, text in choices if text is not None), ("", ""),
+        )
         wants_cover = bool(requested & {"cover_summary", "cover_data"})
         cover_info = (
             _extract_cover(audio, tags, warnings=warnings, include_data="cover_data" in requested)
@@ -966,11 +974,7 @@ class LibraryInspector:
         if "lyrics_text" in requested and lyrics_text:
             lyrics_info["text"] = lyrics_text
         if wants_lyrics:
-            try:
-                choices = _lyrics_tag_values(tags)
-            except Exception as exc:
-                _warn(warnings, code="lyrics_choices_read_failed", detail=exc.__class__.__name__)
-                choices = []
+            lyrics_info["sha256"] = _sha256_text(lyrics_text) if lyrics_text else None
             lyrics_info["choices"] = [
                 {"tag": tag, "sha256": _sha256_text(text) if text is not None else None,
                  "format": lyrics_text_format(text) if text is not None else "unsupported",
@@ -1407,12 +1411,13 @@ class LibraryInspector:
         after_lyrics = after_full.get("lyrics") or {}
         text = str(after_lyrics.get("text") or "")
         tag_verified = bool(after_full.get("exists") and text == lyrics)
-        if verify_exact and after_full.get("exists"):
-            try:
-                _, _, tags = self._embedded_resource_file(file_path)
-                tag_verified = any(text == lyrics for _, text in _lyrics_tag_values(tags))
-            except Exception:
-                tag_verified = False
+        if verify_exact and tag_verified:
+            # Exact references must resolve back to the selected text, not merely
+            # to another frame hidden behind stale primary lyrics.
+            tag_verified = after_lyrics.get("sha256") == actual_hash and any(
+                choice.get("tag") == after_lyrics.get("source") and choice.get("sha256") == actual_hash
+                for choice in after_lyrics.get("choices", [])
+            )
         after = _evidence_without_lyrics_text(after_full)
         if not tag_verified:
             warnings.append({"code": "lyrics_readback_mismatch", "detail": file_path})
@@ -1633,50 +1638,56 @@ def _extract_metadata(tags: Any, *, audio_format: str = "", warnings: list[dict[
     return metadata
 
 
-def _extract_lyrics(tags: Any, *, warnings: list[dict[str, str]]) -> tuple[str, str]:
-    for key in _LYRICS_KEYS:
-        try:
-            if key in tags:
-                text = _stringify(tags[key])
-                if text:
-                    return text, str(key)
-        except Exception as exc:
-            _warn(warnings, code="lyrics_tag_read_failed", detail=f"{key}:{exc.__class__.__name__}:{exc}")
-            continue
-    # ID3 lyrics frames commonly have keys like USLT::eng.
-    try:
-        keys = list(tags.keys())
-    except Exception as exc:
-        _warn(warnings, code="lyrics_keys_read_failed", detail=f"{exc.__class__.__name__}:{exc}")
-        keys = []
-    for key in keys:
-        key_text = str(key)
-        if key_text.startswith(("USLT", "SYLT")) or "lyric" in key_text.lower():
-            try:
-                text = _stringify(tags[key])
-            except Exception as exc:
-                _warn(warnings, code="lyrics_tag_read_failed", detail=f"{key_text}:{exc.__class__.__name__}:{exc}")
-                continue
-            if text:
-                return text, key_text
-    return "", ""
+def _is_lyrics_text_tag(label: str) -> bool:
+    if label.startswith("USLT:") or label == "\xa9lyr":
+        return True
+    if label.startswith("TXXX:"):
+        label = label.partition(":")[2]
+    # Common spellings of the same text field; no substring matching.
+    alias = re.sub(r"[\s_\-]+", "", label.casefold())
+    return alias in _LYRICS_TEXT_ALIASES
 
 
 def lyrics_text_format(text: str) -> str:
     return "lrc" if any(_TIMESTAMP_RE.match(line) for line in text.splitlines()) else "plain"
 
 
-def _lyrics_tag_values(tags: Any) -> list[tuple[str, str | None]]:
-    values = []
-    for key in tags.keys():
+def _lyrics_tag_values(
+    tags: Any, *, warnings: list[dict[str, str]] | None = None,
+) -> list[tuple[str, str | None]]:
+    """One ordered, lossless inventory for display, resource selection and verification.
+
+    Keep the historical priority of canonical fields followed by file-native order.
+    An unsupported synchronized ID3 frame is discoverable but never displayed as
+    text. Read evidence tolerates an unreadable tag; resource resolution fails closed.
+    """
+    try:
+        keys = list(tags.keys())
+    except Exception as exc:
+        if warnings is None:
+            raise
+        _warn(warnings, code="lyrics_keys_read_failed", detail=f"{exc.__class__.__name__}:{exc}")
+        return []
+    priorities = {name: index for index, name in enumerate(_LYRICS_KEYS)}
+    keys.sort(key=lambda key: priorities.get(str(key), len(priorities)))
+    values: list[tuple[str, str | None]] = []
+    for key in keys:
         label = str(key)
         if label.startswith("SYLT:"):
             values.append((label, None))
-        elif label.startswith("USLT:") or label.lower() in {"lyrics", "unsyncedlyrics", "\xa9lyr"}:
-            value = getattr(tags[key], "text", tags[key])
+            continue
+        if not _is_lyrics_text_tag(label):
+            continue
+        try:
+            frame = tags[key]
+            value = getattr(frame, "text", frame)
             for text in value if isinstance(value, (list, tuple)) else [value]:
                 if isinstance(text, str) and text.strip():
                     values.append((label, text))
+        except Exception as exc:
+            if warnings is None:
+                raise
+            _warn(warnings, code="lyrics_tag_read_failed", detail=f"{label}:{exc.__class__.__name__}:{exc}")
     return values
 
 
@@ -2011,8 +2022,13 @@ def _write_mp3_lyrics(path: Path, lyrics: str, semantics: dict[str, Any] | None 
     if USLT is None:
         raise RuntimeError("mutagen_id3_uslt_unavailable")
     for key in list(audio.tags.keys()):
-        if str(key).startswith("USLT"):
+        label = str(key)
+        if label.startswith("USLT:"):
             del audio.tags[key]
+        elif label.startswith("TXXX:") and _is_lyrics_text_tag(label):
+            # A lyric replacement must update existing textual lyric aliases as
+            # well. Otherwise the next read may still select the old content.
+            audio.tags[key].text = [lyrics]
     semantics = semantics or {}
     language = str(semantics.get("language") or "eng")
     description = str(semantics.get("description") or "")
