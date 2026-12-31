@@ -19,6 +19,20 @@ outcomes and scope; HTTP success and even completed lookups can be negative.
 Use full only for detailed retained evidence; explicit lyric text needs no
 second read.
 
+Read-time summaries are additive and not stored in the ledger. For interrupted
+batches, check zero-based item indices: an I/O error may leave the current
+item uncertain and later items skipped. Legacy failed_count includes all
+non-success rows. Look at resource_diff for observed changes and candidate_diff
+for rejected edits. Presentation notes and examples do not change approval
+digests. A successful empty lyrics search returns zero candidates; provider
+failures appear in warnings.
+
+`audio.transcribe` sends a clip to the configured processor, not a rating
+decision. Default duration is 15 s, maximum 60 s (masked: explicit end and
+maximum 15 s). Each evidence row reports requested_duration_seconds and the
+actual WAV duration from sample count. End is requested start plus that
+duration, not a model timestamp. Empty clips are not sent.
+
 Every authenticated request uses:
 
 ```http

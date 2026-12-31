@@ -135,6 +135,8 @@ def test_fixed_batch_reports_partial_success_per_file_and_refreshes_once(tmp_pat
         assert result["succeeded_count"] == result["failed_count"] == 1
         assert result["results"][0]["ok"] is True
         assert result["results"][1]["error"] == "stale_approval"
+        assert "成功 1，失败 1" in operation["summary"]
+        assert "未写入" in result["results"][1]["summary"]
         assert navidrome.scans == 1
 
 

@@ -33,17 +33,18 @@ from musicops.actions import (
 )
 from musicops.approval_renderer import render_approval_html
 from musicops.resources import operation_comparison
-from musicops.discovery import constraints, MAX_CONTRACTS, MAX_WAIT_SECONDS, PROTOCOL_VERSION, discovery_view, service_guide
+from musicops.discovery import constraints, describe, MAX_CONTRACTS, MAX_WAIT_SECONDS, PROTOCOL_VERSION, discovery_view, service_guide
 from musicops.library import LibraryInspector
 from musicops.lyrics_provider import LyricsProviderClient
 from musicops.metadata_provider import MetadataProviderClient
+from musicops.explain import explain
 from musicops.navidrome import NavidromeClient
 from musicops.operation_types import OperationStatus, TERMINAL_OPERATION_STATUSES
 from musicops.provenance import verify_source_manifest
 from musicops.remote_stt import run_remote_clip_stt
 from musicops.resource_refs import cover_resource
 from musicops.store import ApprovalError, MusicOpsStore, OperationRecord, RequestConflict
-from musicops.topics import TOPICS, topic_view
+from musicops.topics import TOPICS, load_preferences, topic_view
 from musicops.vmomo import UnconfiguredVmomoClient, VmomoClient
 
 
@@ -228,6 +229,7 @@ def create_app(
         remote_stt_runner=remote_stt_runner or run_remote_clip_stt,
     )
     registry = build_registry()
+    preferences = load_preferences()
     action_schema_digest = registry_digest(registry, context)
     expected_source_manifest = os.environ.get("MUSICOPS_SOURCE_MANIFEST_SHA256", "").lower()
     source_provenance = verify_source_manifest(
@@ -413,6 +415,9 @@ def create_app(
 
     def approval_payload(approval: Any, *, full: bool = False) -> dict[str, Any]:
         payload = approval.to_dict(include_input=full, full=full)
+        payload["summary"] = ("审批已消费，按 operation_id 查询实际结果。" if payload["consumed"] else
+                              "预演已过期，未执行。" if approval.expires_at is not None and approval.expires_at <= time.time() else
+                              "仅预演，未执行。按 /protocol?topic=execution 审核。")
         review_path = f"/approvals/{approval.id}/review"
         payload["review_path"] = review_path
         public_base_url = os.environ.get("MUSICOPS_PUBLIC_BASE_URL", "").strip().rstrip("/")
@@ -581,6 +586,7 @@ def create_app(
                 "request_id_strategy": "Choose one new stable request_id for the retry and reuse it only for transport retries of that submission.",
                 "diagnostic_path": f"/operations/{operation.id}?full=true",
             }
+        payload["summary"] = explain(payload)
         if full:
             payload["events"] = [
                 public
@@ -640,7 +646,7 @@ def create_app(
             return guide
         if topic not in TOPICS and topic not in {"start", "execution"}:
             raise HTTPException(status_code=404, detail="unknown_protocol_topic")
-        return topic_view(guide, topic)
+        return topic_view(guide, topic, preferences)
 
     @app.get("/actions", dependencies=[Depends(authenticate)])
     def actions(
@@ -673,8 +679,7 @@ def create_app(
             for item in selected
         ]
         for row in rows:
-            if rules := constraints(row["name"]):
-                row["constraints"] = rules
+            describe(row)
         if view is not None:
             rows = [discovery_view(row, view) for row in rows]
         return {
@@ -711,6 +716,7 @@ def create_app(
                     "operation_created": False,
                     "business_side_effects": False,
                     "validation_stage": "input", "contract": f"/actions?name={action.name}&view=full",
+                    "summary": "本次输入未通过；按 errors 的字段和提示修正，未创建操作。",
                     "errors": _public_validation_errors(exc, action.name),
                 },
             )
@@ -764,9 +770,12 @@ def create_app(
                 mutation_plan=mutation_plan,
             )
         except RequestConflict as exc:
-            return JSONResponse(status_code=409, content={"ok": False, "detail": str(exc)})
+            return JSONResponse(status_code=409, content={"ok": False, "detail": str(exc),
+                                "summary": "请求冲突，核对原意图和审批；断线恢复须沿用原请求。"})
         except ActionFailure as exc:
             return JSONResponse(status_code=422, content={"ok": False, "detail": exc.code, "error": exc.to_dict(),
+                                                        "contract": f"/actions?name={action.name}&view=full",
+                                                        "summary": "预演未通过；核对引用、摘要及目标现状，未创建操作。",
                                                         "validation_stage": "preview", "operation_created": False})
         return JSONResponse(
             status_code=200 if reused else 202,

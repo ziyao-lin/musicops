@@ -75,6 +75,8 @@ def test_real_file_and_index_date_action_chain(tmp_path, monkeypatch):
         assert response.status_code == 202, response.text
         update = approve(client, response.json()["approval"]["approval_id"], "apply-dates")
         assert update["result"]["results"][0]["tag_verified"] is True
+        assert "新增release_date" in update["result"]["results"][0]["summary"]
+        assert "扫描已受理" in update["summary"]
         read = operation(client, "library.read", {"file_path": "target.flac"}, "read-dates")["result"]
         assert read["metadata"]["date"] == "2006-09-04"
         assert read["metadata"]["release_date"] == "2006"
@@ -83,7 +85,9 @@ def test_real_file_and_index_date_action_chain(tmp_path, monkeypatch):
 
         assert operation(client, "navidrome.verify", verify, "old-index")["error"]["code"] == "navidrome_album_group_mismatch"
         state.update(album_id="original", release="2006", scanning="true")
-        assert operation(client, "navidrome.verify", verify, "scan-in-progress")["error"]["code"] == "navidrome_album_group_unconfirmed"
+        pending = operation(client, "navidrome.verify", verify, "scan-in-progress")
+        assert pending["error"]["code"] == "navidrome_album_group_unconfirmed"
+        assert "尚未确认" in pending["summary"]
         state["scanning"] = "false"
         assert operation(client, "navidrome.verify", verify, "scan-completed")["result"]["verified"]
         assert submit(client, "navidrome.verify", {**verify, "expected_metadata":{"date":"2006"}}, "bad-index-date").status_code == 422

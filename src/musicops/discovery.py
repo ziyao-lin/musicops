@@ -15,7 +15,37 @@ MAX_WAIT_SECONDS = 20
 # These conditions span fields or nested payloads. Keep them discoverable on both
 # views without changing the versioned V8 input schemas.
 RULES = {
+    "audio.transcribe": {
+        "provide_file_path_or_temporary_file_id": (["file_path", "temporary_file_id"], "Choose exactly one audio source."),
+        "end_seconds_must_exceed_start_seconds": (["start_seconds", "end_seconds"], "End must be after start."),
+        "transcription_window_exceeds_60_seconds": (["end_seconds"], "At most 60s; default duration 15s."),
+        "masked_lyrics_stt_requires_bounded_window": (["end_seconds"], "For masks supply an explicit end."),
+        "masked_lyrics_stt_window_exceeds_15_seconds": (["end_seconds"], "Masked window is at most 15s."),
+        "masked_lyrics_stt_provenance_required": (["canonical_source_operation_id", "canonical_lrc_sha256", "music_identity"],
+            "For masks bind all three to the selected source."),
+    },
+    "library.album_diagnose": {
+        "candidate_source_is_exclusive": (["candidate_source", "candidate_paths", "index_song_ids"],
+            "Use candidate_source alone for a search set. Without a selector diagnosis can scan the library."),
+        "index_group_diagnosis_requires_candidate_paths_and_distinct_song_ids": (["candidate_paths", "index_song_ids"],
+            "Explicit index comparison requires paths and at least two distinct song IDs."),
+        "canonical_tracks_and_metadata_operation_id_are_exclusive": (["canonical_tracks", "metadata_operation_id"],
+            "Supply a manifest reference or literal tracks, not both."),
+    },
+    "download.search": {
+        "download_search_requires_query_or_page": (["query", "page"], "Choose one, not both."),
+    },
+    "download.fetch": {
+        "download_requires_inspect_ref_or_candidate_and_quality": (["inspect_ref", "candidate_index", "vmomo_quality"],
+            "Use inspect_ref or bind the search, index and quality for the selected profile."),
+        "normalized_download_requires_search_and_metadata_binding": (["search_operation_id", "inspect_ref",
+            "metadata_operation_id", "manifest_sha256", "provider_track_id"],
+            "normalized_staged needs search or inspection plus all three metadata bindings; omit search_msg_id."),
+        "audio_only_download_requires_search_msg_id": (["inspect_ref", "search_msg_id"],
+            "audio_only needs search_msg_id unless using inspect_ref. Omit normalized metadata bindings."),
+    },
     "library.update_metadata": {
+        "metadata_fields_or_source_required": (["fields", "metadata_source"], "Supply fields, metadata_source or both."),
         "invalid_metadata_value": (["patches.fields"],
             "Use text or integers. Omitted fields (including paired positions) are preserved; empty text clears a field."),
     },
@@ -29,9 +59,13 @@ RULES = {
         "bounded_search_requires_title_and_artist": (["title", "artist"], "For locate supply both; omit query."),
     },
     "navidrome.search": {
+        "index_search_requires_query_filter_or_bitrate_sort": (["query", "album_id", "audio", "sort"],
+            "Supply text, album ID, audio filter or bitrate sort."),
         "album_id_and_query_are_exclusive": (["album_id", "query"], "Choose one album ID or a text query."),
     },
     "navidrome.verify": {
+        "album_group_expectation_requires_exact_path_presence": (["expected_album_group", "match_strategy", "expected_present"],
+            "Group verification requires exact_path and expected_present=true."),
         "invalid_index_metadata_expectation": (["expected_metadata"], "Only nonblank title, artist, album, album_artist; check file tags via library.read."),
         "expected_metadata_required_for_unique_metadata": (["match_strategy", "expected_metadata"], "Use exact_path or supply indexed metadata."),
     },
@@ -52,6 +86,65 @@ RULES["library.update_metadata"]["metadata_source_fields_overlap_literal_fields"
 def constraints(action: str) -> list[dict]:
     return [{"code": code, "fields": fields, "correction": hint}
             for code, (fields, hint) in RULES.get(action, {}).items()]
+
+
+# Presentation only: changing examples must not invalidate outstanding approvals.
+_NOTES = {
+    "audio.transcribe": ("发送所选片段给配置的识别后端。", "evidence[]: requested_duration_seconds、实际 WAV 的 start_seconds/duration_seconds/end_seconds、clip_sha256、status、transcript；不是版本证明。"),
+    "navidrome.refresh": ("请求索引扫描。", "ok 表示受理；需要可见性证据另用 navidrome.verify。"),
+    "temporary.inspect": ("核对临时文件。", "temporary_file: exists、current_sha256（存在时）、sha256、expires_at。"),
+    "temporary.delete": ("移除指定临时文件。", "temporary_file 删除记录；不删除曲库文件。"),
+    "library.add": ("直接入库 audio_only 临时文件，不规范化。", "results[] 目标及 verified；成功消费临时文件。"),
+    "library.move": ("移至未占用的新路径。", "results[] 原路径、目标路径、sha256、verified。"),
+    "library.album_metadata_audit": ("全库检查专辑资料；lookup_candidates 可调用外部来源。", "overall_status、skipped、warnings；候选不是补丁。"),
+    "lyrics.search": ("按已授权范围查歌词候选。", "candidates[].provider 和 provider_id 供 lyrics.fetch；检查 warnings。"),
+    "lyrics.fetch": ("读取选定来源。", "canonical_lrc_sha256 与来源 Operation ID 可绑定翻译；检查 translated_lrc_sha256。"),
+    "lyrics.resolve_masks": ("核对授权原文的逐词修订。", "resolution_status、remaining_mask_count；未解决时不返回完整修订稿。"),
+}
+
+_EXAMPLES = {
+    "audio.transcribe": {"file_path": "Example.flac", "start_seconds": 4, "end_seconds": 12},
+    "navidrome.verify": {"file_path": "Example.flac", "query": "Example", "expected_album_group": {"album_id": "example"}},
+    "navidrome.refresh": {},
+    "temporary.inspect": {"temporary_file_id": "tmp_example"},
+    "temporary.delete": {"temporary_file_id": "tmp_example"},
+    "library.import": {"staged_file_id": "tmp_staged"},
+    "library.add": {"items": [{"temporary_file_id": "tmp_example", "target_file_path": "Example.flac"}]},
+    "library.move": {"items": [{"file_path": "Example.flac", "target_file_path": "Archive/Example.flac"}]},
+    "library.delete": {"items": [{"file_path": "Example.flac"}]},
+    "library.album_metadata_audit": {"lookup_candidates": False},
+    "metadata.search": {"query": "Example Album"},
+    "metadata.fetch": {"provider": "netease", "provider_release_id": "123"},
+    "lyrics.search": {"title": "Example"},
+    "lyrics.fetch": {"provider": "lrclib", "provider_id": "123"},
+    "lyrics.resolve_masks": {
+        "canonical_source_operation_id": "op_example", "canonical_lrc_sha256": "a" * 64,
+        "identity_evidence_operation_id": "op_read", "music_identity": {
+            "title": "Example", "artist": "Example", "identity_status": "confirmed",
+            "source_kind": "library", "source_ref": "Example.flac"},
+        "resolutions": [{"canonical_timestamp": "00:02.00", "original_text": "bl**",
+                         "replacement_text": "blue", "method": "agent_inferred"}],
+    },
+}
+
+
+def describe(row: dict) -> None:
+    name = row["name"]
+    guidance = row["guidance"] = dict(row["guidance"])
+    if rules := constraints(name):
+        row["constraints"] = rules
+    if name in _NOTES:
+        summary, result = _NOTES[name]
+        guidance.update(summary=summary, returns=[result])
+        if name in {"navidrome.refresh", "temporary.delete", "library.album_metadata_audit"}:
+            guidance["side_effects"] = [summary]
+    if "input_schema" in row and name in _EXAMPLES:
+        guidance.setdefault("example", {"input": _EXAMPLES[name], "request_id": f"example-{name}-001"})
+    if name == "library.update_metadata":
+        from musicops.library import ALLOWED_METADATA_PATCH_FIELDS
+        guidance["literal_fields"] = sorted(ALLOWED_METADATA_PATCH_FIELDS)
+    if row["risk"] in {"library_mutation", "permanent_delete"} and name != "library.import":
+        guidance["batch"] = "results[].index 从 0 起；failed/uncertain 仍可能已写部分文件。看逐项 verified、resource_diff（如有）和 navidrome_refresh。"
 
 
 def service_guide(build: dict[str, Any], schema_digest: str) -> dict[str, Any]:
@@ -114,7 +207,7 @@ def service_guide(build: dict[str, Any], schema_digest: str) -> dict[str, Any]:
             "lookup_by_request_id": "/operations?request_id={request_id}",
             "active": [OperationStatus.QUEUED, OperationStatus.RUNNING],
             "terminal": sorted(TERMINAL_OPERATION_STATUSES),
-            "result": "Read operation.status and operation.result or operation.error. HTTP success only confirms the observation.",
+            "result": "Read operation.status, result AND error. failed/uncertain may include successful items. HTTP success only confirms observation.",
             "wait": {
                 "path": "/operations/{operation_id}?wait_seconds=15",
                 "max_seconds": MAX_WAIT_SECONDS,

@@ -9,7 +9,7 @@ import re
 import shutil
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Iterator, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -1716,7 +1716,8 @@ def _lyrics_search(context: ActionContext, _operation: OperationRecord, model: L
 
 
 def _lyrics_fetch(context: ActionContext, _operation: OperationRecord, model: LyricsFetchInput) -> ActionResult:
-    return ActionResult(_require_ok(context.lyrics_provider.fetch(**model.model_dump()), "lyrics_fetch_failed", retryable=True))
+    payload = context.lyrics_provider.fetch(**model.model_dump())
+    return ActionResult(_require_ok(payload, "lyrics_fetch_failed", retryable=payload.get("detail") != "lyrics_not_found"))
 
 
 def _lyrics_resolve_masks(
@@ -1810,7 +1811,9 @@ def _audio_transcribe(context: ActionContext, operation: OperationRecord, model:
         audio_path,
         {"request_id": operation.request_id, "source": source, **model.model_dump()},
     )
-    return ActionResult(_require_ok(payload, "audio_transcribe_failed", retryable=True))
+    retryable = not any(row.get("error") in {"empty_audio_clip", "empty_transcript"}
+                        for row in payload.get("evidence", []))
+    return ActionResult(_require_ok(payload, "audio_transcribe_failed", retryable=retryable))
 
 
 def _prepare_staged_import(
@@ -1922,13 +1925,35 @@ def _check_bound_source(resolved: dict[str, Any] | None, preview_item: dict[str,
         raise ActionFailure("resource_source_changed")
 
 
-def _update_metadata(context: ActionContext, operation: OperationRecord, model: UpdateMetadataInput) -> ActionResult:
+def _batch_handler(items: Callable[..., Iterator[dict[str, Any]]]) -> Handler:
+    """Keep completed evidence if an I/O exception interrupts a later item."""
+    def execute(context: ActionContext, operation: OperationRecord, model: BaseModel) -> ActionResult:
+        results = []
+        try:
+            results.extend(items(context, operation, model))
+        except OSError as exc:
+            # Never resume a generator after an interrupted write. Only the suffix
+            # is known not to have run; the failing item needs live inspection.
+            batch = model.patches if isinstance(model, UpdateMetadataInput) else model.items
+            failed = len(results)
+            for index, item in enumerate(batch[failed:], failed):
+                path = ({"file_path": item.file_path} if hasattr(item, "file_path")
+                        else {"target_file_path": item.target_file_path})
+                outcome = ({"uncertain": True, "error_type": type(exc).__name__}
+                           if index == failed else {"skipped": True, "error": "batch_interrupted"})
+                results.append({"index": index, "ok": False, **path, **outcome})
+        return _finish_batch(context, results)
+
+    return execute
+
+
+@_batch_handler
+def _update_metadata(context: ActionContext, operation: OperationRecord, model: UpdateMetadataInput) -> Iterator[dict[str, Any]]:
     preview = _approval_for(context, operation)
-    results = []
     for index, patch in enumerate(model.patches):
         expected = _preview_item(preview, index)["before"]
         if not _snapshot_matches(context, expected, patch.file_path):
-            results.append({"ok": False, "index": index, "file_path": patch.file_path, "error": "stale_approval"})
+            yield {"ok": False, "index": index, "file_path": patch.file_path, "error": "stale_approval"}
             continue
         fields, source = patch.fields, None
         if patch.metadata_source:
@@ -1940,34 +1965,33 @@ def _update_metadata(context: ActionContext, operation: OperationRecord, model: 
                 if fields != _preview_item(preview, index)["target"]["metadata"]:
                     raise ActionFailure("resource_source_changed")
             except ActionFailure as exc:
-                results.append(_resource_failure(index, patch.file_path, exc))
+                yield _resource_failure(index, patch.file_path, exc)
                 continue
         result = context.library_inspector.metadata_patch(patches=[{
             "file_path": patch.file_path, "fields": fields, "expected_sha256": expected.get("sha256"),
         }], apply=True)
         row = (result.get("results") or [result])[0]
-        results.append({**row, "index": index, **({"resource_source": source} if source else {})})
-    return _finish_batch(context, results)
+        yield {**row, "index": index, **({"resource_source": source} if source else {})}
 
 
-def _update_lyrics(context: ActionContext, operation: OperationRecord, model: UpdateLyricsInput) -> ActionResult:
+@_batch_handler
+def _update_lyrics(context: ActionContext, operation: OperationRecord, model: UpdateLyricsInput) -> Iterator[dict[str, Any]]:
     preview = _approval_for(context, operation)
-    results = []
     for index, item in enumerate(model.items):
         expected = _preview_item(preview, index)["before"]
         if not _snapshot_matches(context, expected, item.file_path):
-            results.append({"ok": False, "index": index, "file_path": item.file_path, "error": "stale_approval"})
+            yield {"ok": False, "index": index, "file_path": item.file_path, "error": "stale_approval"}
             continue
         row_preview = _preview_item(preview, index)
         try:
             lyrics, lyrics_sha256, source = _resolved_update_lyrics(context, item)
             _check_bound_source(source, row_preview)
         except ActionFailure as exc:
-            results.append(_resource_failure(index, item.file_path, exc))
+            yield _resource_failure(index, item.file_path, exc)
             continue
         expected_sha256 = str((row_preview.get("target") or {}).get("lyrics_sha256") or "")
         if not expected_sha256 or lyrics_sha256 != expected_sha256:
-            results.append({"ok": False, "index": index, "file_path": item.file_path, "error": "stale_lyrics_payload"})
+            yield {"ok": False, "index": index, "file_path": item.file_path, "error": "stale_lyrics_payload"}
             continue
         row = context.library_inspector.lyrics_write(
             file_path=item.file_path,
@@ -1981,17 +2005,16 @@ def _update_lyrics(context: ActionContext, operation: OperationRecord, model: Up
             row.setdefault("warnings", []).append({"code": "lyrics_masks_preserved"})
         if source:
             row["resource_source"] = source
-        results.append({**row, "index": index})
-    return _finish_batch(context, results)
+        yield {**row, "index": index}
 
 
-def _update_cover(context: ActionContext, operation: OperationRecord, model: UpdateCoverInput) -> ActionResult:
+@_batch_handler
+def _update_cover(context: ActionContext, operation: OperationRecord, model: UpdateCoverInput) -> Iterator[dict[str, Any]]:
     preview = _approval_for(context, operation)
-    results = []
     for index, item in enumerate(model.items):
         expected = _preview_item(preview, index)["before"]
         if not _snapshot_matches(context, expected, item.file_path):
-            results.append({"ok": False, "index": index, "file_path": item.file_path, "error": "stale_approval"})
+            yield {"ok": False, "index": index, "file_path": item.file_path, "error": "stale_approval"}
             continue
         source = None
         if item.cover_source:
@@ -2002,13 +2025,13 @@ def _update_cover(context: ActionContext, operation: OperationRecord, model: Upd
                 _check_bound_source(source, _preview_item(preview, index))
                 digest = source["sha256"]
             except ActionFailure as exc:
-                results.append(_resource_failure(index, item.file_path, exc))
+                yield _resource_failure(index, item.file_path, exc)
                 continue
         else:
             try:
                 cover_data = base64.b64decode(item.cover_base64, validate=True)
             except (ValueError, TypeError):
-                results.append({"ok": False, "index": index, "file_path": item.file_path, "error": "invalid_cover_base64"})
+                yield {"ok": False, "index": index, "file_path": item.file_path, "error": "invalid_cover_base64"}
                 continue
             media_type, digest = item.media_type, item.cover_sha256
         row = context.library_inspector.cover_write(
@@ -2018,41 +2041,38 @@ def _update_cover(context: ActionContext, operation: OperationRecord, model: Upd
             cover_sha256=digest,
             expected_sha256=expected.get("sha256"),
         )
-        results.append({**row, "index": index, **({"resource_source": source} if source else {})})
-    return _finish_batch(context, results)
+        yield {**row, "index": index, **({"resource_source": source} if source else {})}
 
 
-def _move(context: ActionContext, operation: OperationRecord, model: MoveInput) -> ActionResult:
+@_batch_handler
+def _move(context: ActionContext, operation: OperationRecord, model: MoveInput) -> Iterator[dict[str, Any]]:
     preview = _approval_for(context, operation)
-    results = []
     for index, item in enumerate(model.items):
         row_preview = _preview_item(preview, index)
         if not _snapshot_matches(context, row_preview["before"], item.file_path):
-            results.append({"ok": False, "index": index, "file_path": item.file_path, "error": "stale_approval"})
+            yield {"ok": False, "index": index, "file_path": item.file_path, "error": "stale_approval"}
             continue
         target = context.library_inspector.file_snapshot(item.target_file_path)
         if bool(target.get("exists")) != bool((row_preview.get("target_before") or {}).get("exists")):
-            results.append({"ok": False, "index": index, "file_path": item.file_path, "error": "stale_target"})
+            yield {"ok": False, "index": index, "file_path": item.file_path, "error": "stale_target"}
             continue
-        results.append({"index": index, **context.library_inspector.move_file(**item.model_dump())})
-    return _finish_batch(context, results)
+        yield {"index": index, **context.library_inspector.move_file(**item.model_dump())}
 
 
-def _delete(context: ActionContext, operation: OperationRecord, model: DeleteInput) -> ActionResult:
+@_batch_handler
+def _delete(context: ActionContext, operation: OperationRecord, model: DeleteInput) -> Iterator[dict[str, Any]]:
     preview = _approval_for(context, operation)
-    results = []
     for index, item in enumerate(model.items):
         expected = _preview_item(preview, index)["before"]
         if not _snapshot_matches(context, expected, item.file_path):
-            results.append({"ok": False, "index": index, "file_path": item.file_path, "error": "stale_approval"})
+            yield {"ok": False, "index": index, "file_path": item.file_path, "error": "stale_approval"}
             continue
-        results.append({"index": index, **context.library_inspector.delete_file(file_path=item.file_path)})
-    return _finish_batch(context, results)
+        yield {"index": index, **context.library_inspector.delete_file(file_path=item.file_path)}
 
 
-def _add(context: ActionContext, operation: OperationRecord, model: AddInput) -> ActionResult:
+@_batch_handler
+def _add(context: ActionContext, operation: OperationRecord, model: AddInput) -> Iterator[dict[str, Any]]:
     preview = _approval_for(context, operation)
-    results = []
     for index, item in enumerate(model.items):
         row_preview = _preview_item(preview, index)
         record = context.store.get_temporary_file(item.temporary_file_id)
@@ -2063,17 +2083,16 @@ def _add(context: ActionContext, operation: OperationRecord, model: AddInput) ->
             or record.expires_at <= time.time()
             or record.sha256 != str((row_preview.get("source") or {}).get("sha256") or "")
         ):
-            results.append({"ok": False, "index": index, "target_file_path": item.target_file_path, "error": "stale_temporary_source"})
+            yield {"ok": False, "index": index, "target_file_path": item.target_file_path, "error": "stale_temporary_source"}
             continue
         if bool(target.get("exists")) != bool((row_preview.get("target_before") or {}).get("exists")):
-            results.append({"ok": False, "index": index, "target_file_path": item.target_file_path, "error": "stale_target"})
+            yield {"ok": False, "index": index, "target_file_path": item.target_file_path, "error": "stale_target"}
             continue
         result = context.library_inspector.add_file(source_path=Path(record.path), target_file_path=item.target_file_path, expected_sha256=record.sha256)
         if result.get("ok"):
             Path(record.path).unlink(missing_ok=True)
             context.store.mark_temporary_deleted(record.id)
-        results.append({"index": index, **result})
-    return _finish_batch(context, results)
+        yield {"index": index, **result}
 
 
 def _staged_import(context: ActionContext, operation: OperationRecord, model: StagedImportInput) -> ActionResult:

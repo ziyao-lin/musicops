@@ -79,6 +79,7 @@ def test_wait_timeout_observation_cancellation_and_idempotency(tmp_path):
             assert response.status_code == 200
             assert response.json()["wait"] == {"timed_out": True}
             assert response.json()["operation"]["status"] == "running"
+            assert "原 operation_id" in response.json()["operation"]["summary"]
             assert "result" not in response.json()["operation"]
             second = submit(client, "library.search", {"query": "failed"}, "test-failed-001").json()["operation"]
             queued = client.get(prefix + second["operation_id"], headers=HEADERS).json()["operation"]
