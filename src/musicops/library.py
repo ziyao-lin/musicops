@@ -11,6 +11,7 @@ from time import perf_counter
 from typing import Any, Literal
 import unicodedata
 
+from musicops.resources import edit_diff, tag_fingerprints
 from musicops.metadata_dates import DATE_TAGS, valid_release_date
 
 try:
@@ -32,6 +33,9 @@ try:
     from mutagen.mp4 import MP4, MP4Cover
 except Exception:  # pragma: no cover - import failure is surfaced in patch payload
     MP4 = MP4Cover = None  # type: ignore[assignment]
+
+
+_INVENTORY_FIELDS = {"metadata", "audio", "lyrics_summary", "cover_summary", "tag_fingerprints"}
 
 
 ALLOWED_METADATA_PATCH_FIELDS = {
@@ -403,7 +407,7 @@ class LibraryInspector:
             if scope is not None and size_bytes is not None:
                 result["file_identity"] = {"size_bytes": size_bytes, "mtime_ns": stat.st_mtime_ns}
             if "lyrics_summary" in requested:
-                result["lyrics"] = evidence.get("lyrics") or {"present": False, "length": 0, "line_count": 0}
+                result["lyrics"] = evidence.get("lyrics") or {"status": "unknown"}
             return result
 
         def response(*, exhaustive: bool) -> dict[str, Any]:
@@ -895,8 +899,8 @@ class LibraryInspector:
             "resolved_path": str(resolved),
             "exists": resolved.exists(),
             "metadata": {},
-            "lyrics": {"present": False, "length": 0, "line_count": 0},
-            "cover": {"present": False, "count": 0},
+            "lyrics": {"status": "unknown"},
+            "cover": {"status": "unknown"},
             "warnings": [],
         }
         if not resolved.exists():
@@ -949,7 +953,7 @@ class LibraryInspector:
         cover_info = (
             _extract_cover(audio, tags, warnings=warnings, include_data="cover_data" in requested)
             if wants_cover
-            else {"requested": False}
+            else {"requested": False, "status": "not_requested"}
         )
         duration_seconds = _duration_seconds(audio) if "audio" in requested else None
         audio_properties = {}
@@ -958,6 +962,8 @@ class LibraryInspector:
             mode = str(getattr(info, "bitrate_mode", "")).removeprefix("BitrateMode.")
             audio_properties["audio"] = {
                 "evidence_source": "live_file",
+                **({"codec": info.codec} if getattr(info, "codec", None) else {}),
+                **({"channels": info.channels} if _positive_audio_value(info, "channels") else {}),
                 "bitrate_bps": _positive_audio_value(info, "bitrate"),
                 "sample_rate_hz": _positive_audio_value(info, "sample_rate"),
                 "bit_depth": _positive_audio_value(info, "bits_per_sample"),
@@ -982,8 +988,27 @@ class LibraryInspector:
                 for tag, text in choices
             ]
 
+        for kind, info, wanted in (("lyrics", lyrics_info, wants_lyrics), ("cover", cover_info, wants_cover)):
+            if not wanted:
+                continue
+            incomplete = any(w["code"].startswith(kind + "_") for w in warnings)
+            unsupported = kind == "lyrics" and any(text is None for _, text in choices)
+            info["requested"] = True
+            info["status"] = ("incomplete" if incomplete else "present" if info["present"]
+                              else "unsupported" if unsupported else "absent")
+            if not info["present"] and (incomplete or unsupported):
+                info["present"] = None
+        if not wants_lyrics:
+            lyrics_info = {"requested": False, "status": "not_requested"}
+        fingerprints = {}
+        if "tag_fingerprints" in requested:
+            try:
+                fingerprints["tag_fingerprints"] = tag_fingerprints(tags)
+            except Exception as exc:
+                _warn(warnings, code="tag_inventory_incomplete", detail=type(exc).__name__)
+
         return {
-            **base,
+            **base, **fingerprints,
             "metadata": metadata,
             **({"date_tags": date_tags} if date_tags else {}),
             **({"identity_artists": identity_artists} if identity_artists else {}),
@@ -1008,10 +1033,11 @@ class LibraryInspector:
         stat = resolved.stat()
         evidence = self.evidence_for_file(
             file_path,
-            include={"metadata", "audio", "lyrics_summary", "cover_summary"},
+            include=_INVENTORY_FIELDS,
         )
         return {
             "ok": bool(evidence.get("ok")),
+            **{key: evidence[key] for key in ("tag_fingerprints", "audio") if key in evidence},
             "file_path": file_path,
             "exists": True,
             "size": stat.st_size,
@@ -1057,7 +1083,8 @@ class LibraryInspector:
             }
         after = self.file_snapshot(file_path)
         verified = str((after.get("cover") or {}).get("sha256") or "") == actual_sha256
-        return {"ok": verified, "applied": verified, "verified": verified, "file_path": file_path, "before": before, "after": after}
+        return {"ok": verified, "applied": verified, "verified": verified, "file_path": file_path, "before": before, "after": after,
+                "resource_diff": edit_diff(before, after)}
 
     def move_file(self, *, file_path: str, target_file_path: str) -> dict[str, Any]:
         source = self._resolve(file_path)
@@ -1098,7 +1125,11 @@ class LibraryInspector:
             shutil.copy2(source_path, temporary_path)
             if _sha256_file(temporary_path) != source_sha256:
                 raise OSError("copy_hash_mismatch")
-            os.replace(temporary_path, target)
+            # Atomic no-clobber, including a competing arrival after the preview.
+            try:
+                os.link(temporary_path, target)
+            except FileExistsError:
+                return {"ok": False, "target_file_path": target_file_path, "error_type": "target_exists"}
         finally:
             temporary_path.unlink(missing_ok=True)
         verified = target.is_file() and _sha256_file(target) == source_sha256
@@ -1224,6 +1255,7 @@ class LibraryInspector:
                     "media_type": cover_media_type,
                 },
                 "audio": {
+                    **evidence["audio"],
                     "format": evidence.get("format") or source_path.suffix.lower().lstrip("."),
                     "duration_seconds": evidence.get("duration_seconds"),
                 },
@@ -1336,7 +1368,7 @@ class LibraryInspector:
         verify_exact: bool = False,
     ) -> dict[str, Any]:
         warnings: list[dict[str, str]] = []
-        file_path = str(file_path or "").strip()
+        file_path = str(file_path or "")
         reason = str(reason or "").strip()
         lyrics = str(lyrics or "")
         expected_hash = str(lyrics_sha256 or "").strip().lower()
@@ -1360,7 +1392,7 @@ class LibraryInspector:
                 detail="file_path must be relative and stay under library_root",
                 warnings=[{"code": "invalid_path", "detail": "file_path must be relative and stay under library_root"}],
             )
-        before = _evidence_without_lyrics_text(self.evidence_for_file(file_path, include_lyrics=True))
+        before = self.evidence_for_file(file_path, include=_INVENTORY_FIELDS)
         if not before.get("exists"):
             return _lyrics_write_error(
                 file_path=file_path,
@@ -1407,7 +1439,7 @@ class LibraryInspector:
                 changes=changes,
                 warnings=[{"code": "lyrics_write_failed", "detail": f"{file_path}:{exc.__class__.__name__}:{exc}"}],
             )
-        after_full = self.evidence_for_file(file_path, include_lyrics=True)
+        after_full = self.evidence_for_file(file_path, include=_INVENTORY_FIELDS, include_lyrics=True)
         after_lyrics = after_full.get("lyrics") or {}
         text = str(after_lyrics.get("text") or "")
         tag_verified = bool(after_full.get("exists") and text == lyrics)
@@ -1423,6 +1455,7 @@ class LibraryInspector:
             warnings.append({"code": "lyrics_readback_mismatch", "detail": file_path})
         return {
             "ok": tag_verified,
+            "resource_diff": edit_diff(before, after),
             "applied": tag_verified,
             "verified": tag_verified,
             "tag_verified": tag_verified,
@@ -1471,7 +1504,7 @@ class LibraryInspector:
 
     def _metadata_patch_one(self, *, patch: dict[str, Any], apply: bool, index: int) -> dict[str, Any]:
         warnings: list[dict[str, str]] = []
-        file_path = str(patch.get("file_path") or "").strip()
+        file_path = str(patch.get("file_path") or "")
         fields = patch.get("fields") or {}
         reason = str(patch.get("reason") or "").strip()
         if not isinstance(fields, dict) or not fields:
@@ -1485,7 +1518,7 @@ class LibraryInspector:
             resolved = self._resolve(file_path)
         except ValueError:
             return _metadata_patch_error(index=index, file_path=file_path, code="invalid_path", detail="file_path must be relative and stay under library_root")
-        before = self.evidence_for_file(file_path)
+        before = self.evidence_for_file(file_path, include=_INVENTORY_FIELDS)
         if not before.get("exists"):
             return {
                 "ok": False,
@@ -1549,7 +1582,7 @@ class LibraryInspector:
                 "warnings": [{"code": "metadata_write_failed", "detail": f"{file_path}:{exc.__class__.__name__}:{exc}"}],
                 "error_type": exc.__class__.__name__,
             }
-        after = self.evidence_for_file(file_path)
+        after = self.evidence_for_file(file_path, include=_INVENTORY_FIELDS)
         verified = _metadata_patch_verified(after.get("metadata") or {}, normalized_fields)
         if not verified:
             warnings.append({"code": "metadata_readback_mismatch", "detail": file_path})
@@ -1557,6 +1590,7 @@ class LibraryInspector:
             "ok": verified,
             "verified": verified,
             "tag_verified": verified,
+            "resource_diff": edit_diff(before, after),
             "index": index,
             "file_path": file_path,
             "reason": reason,

@@ -634,7 +634,12 @@ def test_prepare_reuses_original_resources_and_publishes_with_one_write(tmp_path
         approval_id = preview.json()["approval"]["approval_id"]
         review = client.get(f"/approvals/{approval_id}/review").text
         assert "Future → Soundtrack Ensemble" in review
-        assert approve(client, approval_id, "preserve-import-execute")["status"] == "succeeded"
+        published_op = approve(client, approval_id, "preserve-import-execute")
+        assert published_op["status"] == "succeeded"
+        point, = published_op["result"]["recovery_points"]
+        assert point["backup_file_path"] == backup.name
+        assert point["sha256"] == hashlib.sha256(before).hexdigest()
+        assert published_op["result"]["comparisons"] == staged["result"]["comparisons"]
         published = FLAC(old)
         assert published["albumartist"] == ["Soundtrack Ensemble"]
         assert published["album"] == ["Canonical Album"] and published["tracknumber"][0].split("/")[0] == "1"

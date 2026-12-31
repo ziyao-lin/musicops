@@ -15,11 +15,18 @@
 }
 ```
 
-Submit it with `POST /operations` and poll
-`GET /operations/{operation_id}` until `succeeded`, `failed`,
-`uncertain`, or `cancelled`. Use `?full=true` only when a large result is
-needed. The authoritative catalog is `GET /actions`; use
-`GET /actions?name=library.search&full=true` for one input schema.
+Start with authenticated `GET /protocol?topic=start` (L0). Choose a task (L1),
+then follow its `contracts_batch` for selected actions and constraints (L2).
+For nested fields and edge cases use `full_contract` and `GET /protocol` (L3).
+Live policy wins. A valid input is not an assertion of authorization or intent.
+
+Submit with `POST /operations?wait_seconds=15` for a bounded wait (0–20 s;
+omit to enqueue as before). An approval is not an operation. On timeout use
+`GET /operations/{operation_id}?wait_seconds=15&view=evidence`, not another
+submission. After disconnect recover by request ID. Check status, per-item
+outcomes and scope; HTTP success and even completed lookups can be negative.
+Use full only for detailed retained evidence; explicit lyric text needs no
+second read.
 
 Every authenticated request uses:
 
@@ -177,6 +184,36 @@ Vmomo calls. These timers are local to the running client. Read
 timer extension. Review any earlier clicked failure before choosing further
 work. A new attempt requires a new request ID. Reuse the original ID only
 for transport recovery.
+
+## Compare and replace owned files
+
+* Read by **one** live relative path, song ID, or retained search member.
+  Reuse the canonical relative `file_path` only on `match_status=found`;
+  an indexed path can be virtual. Default (also empty) include reads metadata,
+  audio and both summaries. Only `status=absent` means a checked absence.
+  `not_requested`, `incomplete`, `unsupported` and `unknown` are not negatives.
+* Compare any two complete retained observations with
+  `GET /operations/{new_read_or_prepare_id}?compare_to={original_read_id}`.
+  This only compares snapshots, not current files. Partial reads cannot prove loss.
+  Prepare also automatically compares any occupied destination and each explicit
+  library donor (lyrics or artwork), including across paths. It never guesses
+  the old file from a similar title. No comparisons means **no baseline**.
+* Inspect `resource_diff` in comparisons or individual edit results. Physical
+  tag fingerprints include custom keys and aliases; mapped metadata, distinct
+  lyric texts, artwork bytes and known audio properties are independent.
+  A renamed tag may be lost while the corresponding text is preserved.
+  Single content replacements are modifications; alternate variants are
+  set differences. Normalization still writes only the existing allowlist.
+  Retain the original if any desired resource cannot be represented.
+  Provider tier is a declaration, not a measurement or a mastering assessment.
+* Keep the original in place for a different destination. For same-path
+  collisions use an authorized `library.move` to an unoccupied backup path.
+  Publication rechecks original hashes in place or at verified destinations
+  of the last 100 successful moves. On stale evidence inspect and prepare anew.
+  Review `recovery_points` and file verification separately from index visibility.
+  To recover, verify the backup digest, move any new file aside without
+  overwriting, restore via an authorized move, then recheck the file and index.
+  Never infer deletion authority. No automatic inheritance or extra approval.
 
 ## Normalized Import
 

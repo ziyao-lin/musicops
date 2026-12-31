@@ -177,7 +177,8 @@ RELATED = {
 SEMANTICS = {
     "quality": ("vmomo_media", "vmomo_recovery"),
     "acquire": ("inspect_ref", "vmomo_media", "vmomo_recovery"),
-    "import": ("download_ref", "staged_file_id", "lyrics", "cover"),
+    "import": ("download_ref", "staged_file_id", "replacement", "comparison"),
+    "files": ("read", "comparison"),
     "lyrics": ("lyrics",),
     "cover": ("cover",),
 }
@@ -192,13 +193,12 @@ def topic_view(guide: dict[str, Any], topic: str) -> dict[str, Any]:
     if topic == "start":
         return {
             **result,
-            "purpose": "MusicOps manages the authorized personal music library. Choose only the relevant topic or contract.",
+            "level": "L0",
+            "purpose": "Search, verify and manage the authorized personal music library.",
             "find": (
-                "Use navidrome.search with query for ordinary music lookup and duplicates. "
-                "Choose a relevant returned member, including version variants; no exact re-search is needed. "
-                "Indexed audio can answer routine quality questions when labeled as index evidence. "
-                "For live properties or lyrics use library.read. For metadata, lyric or cover edits pass "
-                "the selected search member as target. An index miss leaves physical presence unknown; do not automatically scan files."
+                "navidrome.search(query) → library.read(index_song_id) for live evidence. "
+                "Index misses do not prove absence. Default reads include lyric and cover summaries; "
+                "not_requested is not absent. For edits use the search member as target."
             ),
             "lookup": "/actions?names=navidrome.search&view=compact",
             "lookup_and_read": "/actions?names=navidrome.search,library.read&view=compact",
@@ -213,13 +213,12 @@ def topic_view(guide: dict[str, Any], topic: str) -> dict[str, Any]:
             },
             "topics": {name: {"for": entry[0], "get": topic_path(name)} for name, entry in TOPICS.items()},
             "catalog": guide["discovery"]["catalog"],
-            "contracts": "Use compact for selected actions only. Follow full_contract for nested fields, "
-                         "advanced options or validation. Use catalog for other capabilities.",
+            "contracts": "L1 topics → contracts_batch (L2) → full_contract (L3).",
             "policy": "Discussion stays read-only. Require explicit intent for downloads, writes and "
                       "overwrites, separate explicit authorization for permanent deletion and live "
                       "approval policy throughout. Resolve significant identity or target ambiguity first.",
             "execution": topic_path("execution"),
-            "when_ready": "For normal read-only calls quick_read is sufficient. Read execution for writes, approval, cancellation or recovery. Protect approval URLs.",
+            "when_ready": "Read execution for writes or recovery. Protect approval URLs.",
             "complete_protocol": "/protocol",
         }
     result["start"] = topic_path("start")
@@ -232,7 +231,8 @@ def topic_view(guide: dict[str, Any], topic: str) -> dict[str, Any]:
         }
     title, actions, advice = TOPICS[topic]
     result.update(
-        purpose=title, guidance=advice,
+        level="L1", purpose=title, guidance=advice,
+        contracts_batch="/actions?names=" + ",".join(actions) + "&view=compact",
         contracts={a: f"/actions?name={a}&view=compact" for a in actions},
         execution=topic_path("execution"),
     )

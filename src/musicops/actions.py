@@ -17,7 +17,7 @@ from musicops.identity import (
     album_key, artist_identity_compatible, compare_track_identities, compare_versions,
     identity_compatible as _identity_compatible, title_parts,
 )
-from musicops.library import LibraryInspector
+from musicops.library import LibraryInspector, ALLOWED_METADATA_PATCH_FIELDS
 from musicops.lyrics_provider import LyricsProviderClient
 from musicops.masked_lyrics import MASK_PATTERN, resolve_masked_lyrics
 from musicops.metadata_dates import RELEASE_DATE_DESCRIPTION, valid_release_date
@@ -354,6 +354,9 @@ class NavidromeVerifyInput(ActionInput):
             raise ValueError("expected_metadata_required_for_unique_metadata")
         if self.expected_metadata.keys() & {"date", "release_date", "releasedate", "original_date", "originaldate", "year"}:
             raise ValueError("Date fields require library.read or expected_album_group.release_date")
+        if (self.expected_metadata.keys() - {"title", "artist", "album", "album_artist"}
+                or any(not isinstance(v, str) or not v.strip() for v in self.expected_metadata.values())):
+            raise ValueError("invalid_index_metadata_expectation")
         if self.expected_album_group is not None and (not self.expected_present or self.match_strategy != "exact_path"):
             raise ValueError("album_group_expectation_requires_exact_path_presence")
         return self
@@ -597,6 +600,8 @@ class MetadataPatchItem(LibraryMutationTarget):
 
     @model_validator(mode="after")
     def validate_release_date(self) -> "MetadataPatchItem":
+        if self.fields.keys() - ALLOWED_METADATA_PATCH_FIELDS:
+            raise ValueError("unsupported_metadata_fields")
         if not self.fields and self.metadata_source is None:
             raise ValueError("metadata_fields_or_source_required")
         if self.metadata_source and self.fields.keys() & set(self.metadata_source.fields):
@@ -874,6 +879,9 @@ def _staged_import_resources(model: BaseModel) -> list[tuple[str, str]]:
         resources.append(("write", f"temporary:{staged_file_id}"))
     if target_file_path:
         resources.append(("write", f"library:{target_file_path}"))
+    for path in getattr(model, "_retained_paths", ()):
+        if path != target_file_path:
+            resources.append(("read", f"library:{path}"))
     return sorted(set(resources))
 
 
@@ -1139,6 +1147,11 @@ def _navidrome_verify(context: ActionContext, _operation: OperationRecord, model
         retryable=True,
     )
     payload["expected_present"] = model.expected_present
+    payload["verification_scope"] = "index_query_only"
+    if model.match_strategy == "exact_path" and not model.expected_present:
+        if not payload.get("matched") and (payload.get("path_matched") or payload.get("unmapped_path_count")):
+            payload.update(verified=False, verification_status="present_or_unmapped")
+            raise ActionFailure("navidrome_absence_unconfirmed", detail=payload)
     if model.match_strategy == "unique_metadata" and payload.get("metadata_ambiguous"):
         payload["verified"] = False
         payload["verification_status"] = "ambiguous"
@@ -1170,6 +1183,7 @@ def _navidrome_verify(context: ActionContext, _operation: OperationRecord, model
         payload["album_group_evidence"] = {"expected": expected, "observed": observed, "scan_in_progress": scanning}
         payload["verified"] = confirmed and all(observed.get(key) == value for key, value in expected.items())
         if not payload["verified"]:
+            payload["verification_status"] = "album_group_mismatch" if confirmed else "album_group_unconfirmed"
             code = "navidrome_album_group_mismatch" if confirmed else "navidrome_album_group_unconfirmed"
             raise ActionFailure(code, detail=payload, retryable=True)
     return ActionResult(payload)
@@ -1619,6 +1633,13 @@ def _download_fetch(context: ActionContext, operation: OperationRecord, model: D
                 "filename_quality": filename_quality,
                 "selected_quality": model.vmomo_quality,
             }
+        measured = LibraryInspector(path.parent).evidence_for_file(path.name, include={"audio"})
+        audio_evidence = {
+            "declared": {"source": "provider_selection", "tier": model.vmomo_quality},
+            "measured": measured.get("audio"), "audio_type": measured.get("audio_type"),
+            "duration_seconds": measured.get("duration_seconds"),
+            "status": "measured" if measured.get("audio") else "unconfirmed",
+        }
         record = context.store.create_temporary_file(
             kind="downloaded_audio",
             path=str(path),
@@ -1663,6 +1684,7 @@ def _download_fetch(context: ActionContext, operation: OperationRecord, model: D
         "quality_selection": quality_selection,
         "media_description": requested.get("selected_media"),
         **({"inspect_ref": model.inspect_ref} if inspected else {}),
+        "audio_evidence": audio_evidence,
         "transfer": {
             "attempts": payload.get("attempts"),
             "attempts_total": model.retries + 1,

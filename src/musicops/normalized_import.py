@@ -14,7 +14,8 @@ from musicops.actions import ActionContext, ActionFailure, StagedLyricsInput, Vm
 from musicops.identity import compare_track_identities, identity_compatible as _identity_compatible, title_parts
 from musicops.library import LibraryInspector
 from musicops.agent_translation import assemble_bilingual_lrc, validate_canonical_sha256
-from musicops.resource_refs import cover_resource, lyrics_resource, succeeded_source
+from musicops.resources import inventory, resource_diff
+from musicops.resource_refs import _read_file_resource, cover_resource, lyrics_resource, succeeded_source
 from musicops.store import OperationRecord
 from musicops.vmomo import file_facts
 
@@ -396,6 +397,70 @@ def _resolve_download_ref(context: ActionContext, model: Any) -> Any:
     return model.model_copy(update=derived)
 
 
+def _comparison_sources(context: ActionContext, model: Any, target: str, staged: Path) -> dict:
+    """Compare the occupied destination and explicit donors, never guess by title."""
+    library = context.library_inspector
+    paths: dict[str, list[str]] = {}
+    if library.resolve_path(target).get("is_file"):
+        paths[target] = ["destination"]
+    for kind in ("lyrics_source", "cover_source"):
+        source = getattr(model, kind)
+        if source is not None and source.type == "library_file":
+            paths.setdefault(source.file_path, []).append(kind)
+    after = _inventory(LibraryInspector(staged.parent), staged.name)
+    comparisons = []
+    for path, roles in paths.items():
+        def observe(relative: str) -> tuple[dict, str]:
+            return _inventory(library, relative), file_facts(library._resolve(relative))["sha256"]
+
+        (before, digest), relative = _read_file_resource(context, path, None, observe)
+        if (("lyrics_source" in roles and not set(before["lyrics"]).intersection(after["lyrics"]))
+                or ("cover_source" in roles and not set(before["cover"]).intersection(after["cover"]))):
+            raise ActionFailure("resource_source_changed", detail={"file_path": path})
+        comparisons.append({
+            "original": {"file_path": relative, "sha256": digest}, "roles": roles,
+            "target_file_path": target, "resource_diff": resource_diff(before, after),
+        })
+    return {"comparisons": comparisons, "staged_inventory": after}
+
+
+def _inventory(library: LibraryInspector, path: str) -> dict:
+    evidence = library.evidence_for_file(path, include={
+        "metadata", "audio", "lyrics_summary", "cover_summary", "tag_fingerprints",
+    })
+    if not evidence.get("ok") or not evidence.get("exists") or evidence.get("warnings"):
+        raise ActionFailure("resource_inventory_incomplete", detail={"file_path": path})
+    return inventory(evidence)
+
+
+def _recovery_points(context: ActionContext, audit: dict) -> list[dict]:
+    # An occupied destination can only be vacated by preserving the observed
+    # bytes. Accept any verified library.move destination, never delete a donor.
+    points = []
+    for row in audit.get("comparisons", []):
+        original = row["original"]
+        path, digest = original["file_path"], original["sha256"]
+        snapshot = context.library_inspector.file_snapshot(path)
+        if snapshot.get("sha256") == digest:
+            points.append({**original, "state": "in_place"})
+            continue
+        moves = context.store.list_operations(action="library.move", status="succeeded", limit=100)
+        for move in moves:
+            for item in (move.result or {}).get("results", []):
+                if (item.get("verified") and item.get("file_path") == path and item.get("sha256") == digest
+                        and context.library_inspector.file_snapshot(item["target_file_path"]).get("sha256") == digest):
+                    points.append({**original, "state": "moved", "move_operation_id": move.id,
+                                   "backup_file_path": item["target_file_path"]})
+                    break
+            else:
+                continue
+            break
+        else:
+            raise ActionFailure("original_changed_or_backup_unverified", detail=original,
+                                suggested_action="Check the original and its verified move; re-prepare from current evidence.")
+    return points
+
+
 def prepare_staged_import(context: ActionContext, operation: OperationRecord, model: Any) -> dict[str, Any]:
     model = _resolve_download_ref(context, model)
     source = context.store.get_temporary_file(model.temporary_file_id)
@@ -533,6 +598,17 @@ def prepare_staged_import(context: ActionContext, operation: OperationRecord, mo
         shutil.rmtree(output_dir, ignore_errors=True)
         raise ActionFailure("staged_import_prepare_failed", detail=prepared)
 
+    try:
+        comparison = _comparison_sources(context, model, target_file_path, output_path)
+    except Exception:
+        shutil.rmtree(output_dir, ignore_errors=True)
+        raise
+    for row in comparison["comparisons"]:
+        diff = row["resource_diff"]
+        if diff["lost"] or any(change["resource"] in {"cover", "lyrics"} for change in diff["modified"]):
+            warnings.append({"code": "resource_loss_or_replacement", "file_path": row["original"]["file_path"]})
+    quality = {"declared": {"source": "provider_selection", "tier": requested_quality},
+               "measured": prepared["audio"]}
     cover_audit = {key: value for key, value in cover_payload.items() if key != "cover_base64"}
     audit = {
         "import_profile": "normalized_staged",
@@ -554,7 +630,7 @@ def prepare_staged_import(context: ActionContext, operation: OperationRecord, mo
         "content_rating": content_rating,
         "lyrics": lyrics_audit,
         "cover": cover_audit,
-        "staged_readback": prepared,
+        "staged_readback": prepared, **comparison, "audio_evidence": quality,
     }
     if album_artist_override is not None:
         audit["album_artist_override"] = album_artist_override
@@ -568,10 +644,16 @@ def prepare_staged_import(context: ActionContext, operation: OperationRecord, mo
         metadata=audit,
         ttl_seconds=30 * 24 * 60 * 60,
     )
+    staged = record.to_dict()
+    # The ledger stores the binding; don't duplicate the entire diff in the response.
+    staged["metadata"] = {key: value for key, value in staged["metadata"].items() if key != "comparisons"}
     return {
         "ok": True,
         "import_profile": "normalized_staged",
-        "staged_file": record.to_dict(),
+        "staged_file": staged,
+        "comparisons": comparison["comparisons"], "audio_evidence": quality,
+        "verification": {"staged_file": "verified", "published_file": "not_checked",
+                         "index": "not_checked", "business_intent": "not_assessed"},
         "identity_match": identity_match,
         "warnings": warnings,
         "target_file_path": target_file_path,
@@ -619,7 +701,7 @@ def preview_staged_import(context: ActionContext, model: Any) -> dict[str, Any]:
             detail={
                 "target_file_path": target_file_path,
                 "existing_sha256": str(target_before.get("sha256") or ""),
-                "staged_sha256": record.sha256,
+                "staged_sha256": record.sha256, "comparisons": audit.get("comparisons", []),
             },
         )
 
@@ -637,6 +719,8 @@ def preview_staged_import(context: ActionContext, model: Any) -> dict[str, Any]:
         "target_file_path": target_file_path,
         "warnings": audit.get("warnings") or [],
         "target_before": target_before,
+        "comparisons": audit.get("comparisons", []),
+        "recovery_points": _recovery_points(context, audit),
         "idempotent": idempotent,
         "source": {
             "temporary_file_id": audit.get("source_temporary_file_id"),
@@ -707,6 +791,8 @@ def bind_staged_target(context: ActionContext, operation: OperationRecord, model
         raise ActionFailure("approval_preview_invalid")
     row = items[0]
     return model.model_copy(update={
+        "_retained_paths": [point.get("backup_file_path") or point["file_path"]
+                            for point in row.get("recovery_points", [])],
         "target_file_path": model.target_file_path or row.get("target_file_path"),
         "manifest_sha256": model.manifest_sha256 or row.get("manifest_sha256"),
     })
@@ -749,6 +835,9 @@ def publish_staged_import(context: ActionContext, operation: OperationRecord, mo
     if bool(target_before.get("exists")) != bool(preview_before.get("exists")) and not idempotent:
         raise ActionFailure("stale_target")
 
+    points = _recovery_points(context, audit)
+    if points != row.get("recovery_points", []) or row.get("comparisons", []) != audit.get("comparisons", []):
+        raise ActionFailure("replacement_evidence_changed")
     if idempotent:
         result = {
             "ok": True,
@@ -770,14 +859,16 @@ def publish_staged_import(context: ActionContext, operation: OperationRecord, mo
     try:
         readback = context.library_inspector.evidence_for_file(
             model.target_file_path,
-            include={"metadata", "audio", "lyrics_text", "cover_summary"},
+            include={"metadata", "audio", "lyrics_text", "cover_summary", "tag_fingerprints"},
         )
         snapshot = context.library_inspector.file_snapshot(model.target_file_path)
     except Exception as exc:
         rollback = {"attempted": False, "ok": False}
         if not idempotent:
             try:
-                rollback = {"attempted": True, **context.library_inspector.delete_file(file_path=model.target_file_path)}
+                current = context.library_inspector._resolve(model.target_file_path)
+                if current.is_file() and file_facts(current)["sha256"] == record.sha256:
+                    rollback = {"attempted": True, **context.library_inspector.delete_file(file_path=model.target_file_path)}
             except Exception as rollback_exc:
                 rollback = {
                     "attempted": True,
@@ -801,6 +892,10 @@ def publish_staged_import(context: ActionContext, operation: OperationRecord, mo
         and snapshot.get("exists")
         and str(snapshot.get("sha256") or "") == record.sha256
         and all(str((readback.get("metadata") or {}).get(key) or "") == str(value) for key, value in expected_metadata.items())
+        and (not audit.get("staged_inventory") or (
+            not readback.get("warnings") and "tag_fingerprints" in readback and readback.get("audio")
+            and inventory(readback) == audit["staged_inventory"]
+        ))
         and actual_lyrics == expected_lyrics
         and actual_cover_sha256 == expected_cover_sha256
     )
@@ -820,8 +915,9 @@ def publish_staged_import(context: ActionContext, operation: OperationRecord, mo
                 "actual_lyrics_sha256": hashlib.sha256(actual_lyrics.encode("utf-8")).hexdigest() if actual_lyrics else "",
                 "expected_cover_sha256": expected_cover_sha256,
                 "actual_cover_sha256": actual_cover_sha256,
-                "rollback": rollback,
+                "rollback": rollback, "recovery_points": points,
             },
+            uncertain=bool(not idempotent and not rollback.get("ok")),
         )
 
     _consume_temporary_file(context, record.id)
@@ -845,5 +941,8 @@ def publish_staged_import(context: ActionContext, operation: OperationRecord, mo
         "provider_track_id": audit.get("provider_track_id"),
         "content_rating": audit.get("content_rating") or {},
         "file": {**result, "readback_verified": True},
+        "comparisons": audit.get("comparisons", []), "recovery_points": points,
+        "audio_evidence": audit.get("audio_evidence"),
+        "verification": {"published_file": "verified", "index": "pending", "business_intent": "not_assessed"},
         "navidrome_refresh": refresh,
     }

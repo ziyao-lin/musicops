@@ -377,7 +377,9 @@ def _index_record_changed(previous: dict[str, Any], current: dict[str, Any]) -> 
 def read_library_track(context: ActionContext, model: Any, *, internal_file_version: bool = False) -> dict[str, Any]:
     library = context.library_inspector
     navidrome = context.navidrome_client
-    include = set(model.include)
+    include = set(model.include or ("metadata", "audio", "lyrics_summary", "cover_summary"))
+    if "metadata" in include:
+        include.add("tag_fingerprints")
     cache: dict[str, tuple[tuple[int, int, int, int, int], dict[str, Any]]] = {}
     result: dict[str, Any] = {
         "ok": True, "evidence_source": "live_file", "scope": "exact_file",
@@ -399,8 +401,9 @@ def read_library_track(context: ActionContext, model: Any, *, internal_file_vers
             if "audio" not in include:
                 projected.pop("audio", None)
                 projected.pop("duration", None)
+                projected.pop("duration_seconds", None)
             return {**projected, **result, "match_status": "found", "exists": True}
-        return {"exists": False if status == "file_missing" else None, **result}
+        return {"exists": None, "lyrics": {"status": "unknown"}, "cover": {"status": "unknown"}, **result}
 
     def check(path: str, size: int | None = None) -> tuple[str, dict[str, Any] | None]:
         result["file_location_checks"] += 1
@@ -410,15 +413,13 @@ def read_library_track(context: ActionContext, model: Any, *, internal_file_vers
     path = model.file_path
     song_id = model.index_song_id
     if path is not None:
-        evidence = library.evidence_for_file(path, include=include)
-        if not evidence.get("ok"):
-            raise ActionFailure("library_read_failed", detail=evidence)
-        exists = evidence.get("exists", False)
-        return {
-            **evidence, **result, "file_location_checks": 1, "metadata_read_count": int(exists),
-            "match_status": "found" if exists else "not_found",
-            "location_status": "exact_path_exists" if exists else "exact_path_missing",
-        }
+        status, evidence = check(path)
+        if evidence is not None:
+            return finish("exact_path_exists", evidence)
+        if status == "file_missing":
+            return {**finish("exact_path_missing"), "file_path": path, "exists": False,
+                    "match_status": "not_found"}
+        raise ActionFailure("library_read_failed", detail={"file_path": path, "location_status": status})
     previous = None
     if model.source is not None:
         source = model.source
@@ -450,7 +451,8 @@ def read_library_track(context: ActionContext, model: Any, *, internal_file_vers
                 return finish("search_member_file_changed")
             if not _identity_matches(previous.get("metadata") or {}, evidence["metadata"], index=False):
                 return finish("file_identity_unconfirmed")
-        result["file_path"] = path
+        if evidence is None:
+            result["file_path"] = path
         return finish(status, evidence)
 
     result.update(scope="indexed_song_live_verification", index_song_id=song_id, index_requests=1)

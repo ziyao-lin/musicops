@@ -4,6 +4,7 @@ import asyncio
 import base64
 from contextlib import asynccontextmanager
 import hashlib
+import json
 import logging
 import os
 from pathlib import Path
@@ -31,7 +32,8 @@ from musicops.actions import (
     registry_digest,
 )
 from musicops.approval_renderer import render_approval_html
-from musicops.discovery import MAX_CONTRACTS, MAX_WAIT_SECONDS, PROTOCOL_VERSION, discovery_view, service_guide
+from musicops.resources import operation_comparison
+from musicops.discovery import constraints, MAX_CONTRACTS, MAX_WAIT_SECONDS, PROTOCOL_VERSION, discovery_view, service_guide
 from musicops.library import LibraryInspector
 from musicops.lyrics_provider import LyricsProviderClient
 from musicops.metadata_provider import MetadataProviderClient
@@ -76,7 +78,7 @@ PUBLIC_PROGRESS_KEYS = {
 }
 
 
-def _public_validation_errors(exc: ValidationError) -> list[dict[str, Any]]:
+def _public_validation_errors(exc: ValidationError, action: str) -> list[dict[str, Any]]:
     errors = []
     for error in exc.errors(include_context=True, include_input=False, include_url=False):
         location = list(error["loc"])
@@ -88,6 +90,11 @@ def _public_validation_errors(exc: ValidationError) -> list[dict[str, Any]]:
         context = error.get("ctx") or {}
         if error_type == "value_error":
             reason = str(context.get("error") or "")
+            rule = next((r for r in constraints(action) if r["code"] == reason), None)
+            if rule:
+                row.update(rule)
+            elif reason.isidentifier():
+                row["code"] = reason
             if reason == "translated_payload_requires_translated_status":
                 row.update(code=reason, fields=["status", "source_sha256", "translated_lines"],
                            correction="For original lyrics omit source_sha256 and translated_lines; translated status requires the source binding.")
@@ -662,6 +669,9 @@ def create_app(
             registry[item].effective_descriptor(context, mutation_mode, full=full or view is not None)
             for item in selected
         ]
+        for row in rows:
+            if rules := constraints(row["name"]):
+                row["constraints"] = rules
         if view is not None:
             rows = [discovery_view(row, view) for row in rows]
         return {
@@ -669,6 +679,19 @@ def create_app(
         }
 
     @app.post("/operations", dependencies=[Depends(authenticate)])
+    async def submit_operation(request: OperationCreateRequest, http: Request,
+                               wait_seconds: float = Query(default=0, ge=0, le=MAX_WAIT_SECONDS)) -> JSONResponse:
+        response = await run_in_threadpool(create_operation, request)
+        if not wait_seconds or response.status_code not in (200, 202):
+            return response
+        body = json.loads(response.body)
+        if "operation" not in body:
+            return response  # strict preview; waiting never executes an approval
+        operation = await observe_until_terminal(http, body["operation"]["operation_id"], wait_seconds)
+        body["operation"] = await run_in_threadpool(operation_payload, operation)
+        body["wait"] = {"timed_out": operation.status not in TERMINAL_OPERATION_STATUSES}
+        return JSONResponse(content=body, status_code=202 if body["wait"]["timed_out"] else 200)
+
     def create_operation(request: OperationCreateRequest) -> JSONResponse:
         action = registry.get(request.action)
         if action is None:
@@ -684,7 +707,8 @@ def create_app(
                     "action": action.name,
                     "operation_created": False,
                     "business_side_effects": False,
-                    "errors": _public_validation_errors(exc),
+                    "validation_stage": "input", "contract": f"/actions?name={action.name}&view=full",
+                    "errors": _public_validation_errors(exc, action.name),
                 },
             )
         normalized_input = _normalized_input(action.name, validated)
@@ -739,7 +763,8 @@ def create_app(
         except RequestConflict as exc:
             return JSONResponse(status_code=409, content={"ok": False, "detail": str(exc)})
         except ActionFailure as exc:
-            return JSONResponse(status_code=422, content={"ok": False, "detail": exc.code, "error": exc.to_dict()})
+            return JSONResponse(status_code=422, content={"ok": False, "detail": exc.code, "error": exc.to_dict(),
+                                                        "validation_stage": "preview", "operation_created": False})
         return JSONResponse(
             status_code=200 if reused else 202,
             content={"ok": True, "reused": reused, "operation": operation_payload(operation)},
@@ -817,7 +842,10 @@ def create_app(
         full: bool = False,
         wait_seconds: float = Query(default=0, ge=0, le=MAX_WAIT_SECONDS),
         view: Literal["evidence", "status", "tracks"] | None = None,
+        compare_to: str | None = Query(default=None, min_length=1, max_length=200),
     ) -> dict[str, Any]:
+        if compare_to and view in {"status", "tracks"}:
+            raise HTTPException(status_code=422, detail="comparison_requires_evidence")
         if full and view is not None:
             raise HTTPException(status_code=422, detail="conflicting_operation_views")
         operation = (
@@ -826,6 +854,15 @@ def create_app(
         )
         payload = await run_in_threadpool(observed_payload, operation, full, view)
         response = {"ok": True, "operation": payload}
+        if compare_to and operation.status == "succeeded":
+            original = await run_in_threadpool(observe_operation, compare_to)
+            if (original.action != "library.read" or original.status != "succeeded"
+                    or min(original.payload_expires_at, operation.payload_expires_at) <= time.time()):
+                raise HTTPException(status_code=422, detail="retained_original_read_required")
+            try:
+                response["comparison"] = operation_comparison(original, operation)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
         if wait_seconds:
             response["wait"] = {"timed_out": operation.status not in TERMINAL_OPERATION_STATUSES}
         return response
