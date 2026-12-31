@@ -386,7 +386,7 @@ def _render_import_details(item: dict[str, Any], cover_asset: dict[str, Any]) ->
             f"{warning.get('selected_quality')} 为准。"
         )
     for warning in item.get("warnings") or []:
-        warnings.append(f"{warning.get("code")}: {json.dumps(warning, ensure_ascii=False)}")
+        warnings.append(f"{warning.get('code')}: {json.dumps(warning, ensure_ascii=False)}")
     warning_markup = "".join(f'<div class="import-warning">{_e(value)}</div>' for value in warnings)
 
     metadata_rows = [(str(key), value) for key, value in metadata.items()]

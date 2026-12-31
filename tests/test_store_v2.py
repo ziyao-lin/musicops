@@ -3,7 +3,9 @@ from __future__ import annotations
 from pathlib import Path
 import time
 
-from musicops.store import ApprovalError, MusicOpsStore
+import pytest
+
+from musicops.store import ApprovalError, MusicOpsStore, RequestConflict
 
 
 SCHEMA_DIGEST = "a" * 64
@@ -110,6 +112,7 @@ def test_large_payloads_scrub_after_30_days_and_small_history_remains(tmp_path):
     assert retained and retained.status == "succeeded" and retained.action == "lyrics.translate"
     assert retained.input["small"] == "kept"
     assert retained.input["canonical_lrc"]["omitted"] is True
+    assert retained.payload_expires_at <= time.time()
     assert retained_approval and retained_approval.preview["items"][0]["lyrics_text"]["omitted"] is True
 
 
@@ -166,3 +169,51 @@ def test_running_operation_heartbeat_keeps_worker_ready(tmp_path):
 
     assert store.heartbeat(operation.id, "worker-1", lease_seconds=30) is True
     assert store.worker_healthy(max_age_seconds=15) is True
+
+
+def test_stale_worker_cannot_emit_events_or_release_current_locks(tmp_path):
+    store = MusicOpsStore(tmp_path / "ledger.db")
+    op, _ = store.create_operation(action="library.read", input={}, request_id="lease-race")
+    store.claim_next_operation("current", lease_seconds=60)
+    assert store.acquire_resources(op.id, [("write", "library:path")], lease_expires_at=time.time() + 60)
+    store.recover_expired(op.id, safe_to_retry=False)
+    store.finish(op.id, status="failed", worker_id="old")
+    store.requeue(op.id, "old", reason="late")
+    assert store.latest_operation_event(op.id)["event_type"] == "claimed"
+    with store._connect() as con:
+        assert con.execute("SELECT count(*) FROM resource_locks").fetchone()[0] == 1
+    assert store.cancel(op.id).status == "running" and store.is_cancel_requested(op.id)
+    assert store.finish(op.id, worker_id="current", status="succeeded").status == "succeeded"
+
+
+def test_same_input_different_approvals_are_not_transport_retries(tmp_path):
+    store = MusicOpsStore(tmp_path / "ledger.db")
+    provenance = dict(action_schema_digest=SCHEMA_DIGEST, action_contract_digest=CONTRACT_DIGEST)
+    first, second = [store.create_approval(action="library.move", input={}, preview={"version": i},
+                     request_id=f"preview-{i}", **provenance)[0] for i in range(2)]
+    args = dict(actor="user", approved_at=time.time(), reason="reviewed", **provenance)
+    execute = store.create_operation_from_approval
+    op, _ = execute(approval_id=first.id, request_id="execute-1", **args)
+    assert execute(approval_id=first.id, request_id="execute-1", **args)[0].id == op.id
+    with pytest.raises(RequestConflict):
+        execute(approval_id=second.id, request_id="execute-1", **args)
+    with pytest.raises(RequestConflict):
+        store.create_operation(action="library.read", input={}, request_id=second.request_id)
+    with store._connect() as con:
+        con.execute("UPDATE approvals SET preview_json='{}' WHERE id=?", (second.id,))
+    with pytest.raises(ApprovalError, match="approval_intent_mismatch"):
+        execute(approval_id=second.id, request_id="execute-2", **args)
+    assert store.get_approval(second.id).consumed_by_operation_id is None
+
+
+def test_backup_is_not_limited_by_unrelated_move_count(tmp_path):
+    store = MusicOpsStore(tmp_path / "ledger.db")
+    op, _ = store.create_operation(action="library.move", input={}, request_id="old-verified-move")
+    item = {"file_path": "old", "target_file_path": "backup", "verified": True, "sha256": "f" * 64}
+    store.finish(op.id, status="succeeded", result={"results": [item]})
+    with store._connect() as con:
+        con.executemany("""INSERT INTO operations(id, action, status, input_json, request_id, result_json,
+                            payload_expires_at, created_at, updated_at)
+                            VALUES (?, 'library.move', 'succeeded', '{}', ?, '{}', 0, ?, 0)""",
+                        [(str(i), str(i), op.created_at + i + 1) for i in range(101)])
+    assert list(store.verified_moves("old", item["sha256"])) == [(op.id, "backup")]

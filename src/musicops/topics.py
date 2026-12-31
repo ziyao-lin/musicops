@@ -8,12 +8,8 @@ TOPICS = {
     "files": (
         "Verify files, missing tracks or duplicates",
         ("library.read", "library.search"),
-        "For routine lookup use navidrome.search with query. Select a returned member; "
-        "use library.read only for requested live properties or file-only information such as lyrics. "
-        "An index miss leaves physical presence unknown; do not automatically scan tags. "
-        "For an intentional physical-file investigation use library.search with explicit scope: "
-        "locate is bounded; complete is a deliberate tag audit. Negative physical evidence "
-        "requires search_exhaustive=true, partial=false and no metadata errors.",
+        "An index miss is not a file audit. library.search: locate is bounded; complete scans tags. "
+        "Negative evidence requires search_exhaustive=true, partial=false and no metadata errors.",
     ),
     "quality": (
         "Compare possible audio upgrades without downloading",
@@ -65,33 +61,17 @@ TOPICS = {
     "album": (
         "Diagnose album splits, repair tags or track positions",
         ("library.album_diagnose", "library.update_metadata", "navidrome.verify"),
-        "Use scoped live evidence and one authoritative edition manifest. Similar names, "
-        "locations or display groups alone cannot merge Deluxe, Clean, Explicit, regional "
-        "or reissue editions. Use the canonical album owner, authoritative disc and track "
-        "map, separate recording and release dates and preserve date precision. Change only "
-        "requested fields. Report unrelated differences, unresolved files and missing tracks "
-        "within scope. Stop at contract limits. Distinguish verified tags from index convergence.",
+        "Compare editions and album owners; distinguish date from release_date. "
+        "Each patch preserves omitted fields, including paired track/disc positions. "
+        "Verified file tags and index convergence are independent.",
     ),
     "acquire": (
         "Select and download an authorized recording",
         ("metadata.search", "metadata.fetch", "download.search", "download.inspect", "download.fetch"),
-        "Check for duplicates using ordinary query search, reusing prior results. Establish recording, release, mix and version with release "
-        "IDs and track lists. Resolve material ambiguity. Keep the same manifest across tracks "
-        "of one edition. Leave missing optional data unset and report material warnings. "
-        "Use Vmomo only. Start with the current page and expand when useful, retaining each "
-        "page's binding. Compare stronger displayed tiers across compatible candidates before "
-        "settling. Consider HQ or default before abandoning a preferred recording. A text "
-        "warning alone need not disqualify it. quality_selection_unavailable excludes that "
-        "tier for this attempt only. Timeout or ambiguous_media leaves availability open. "
-        "Never fetch to bypass inspection. Read error.detail and honor retry_after_seconds. "
-        "For retryable=false or binding failures require changed input or evidence. "
-        "Prefer an accepted inspect_ref for the same tier. "
-        "Reinspect if changed or expired. For direct fetch bind the current page's search "
-        "Operation, candidate reference, index and displayed tier or default. Include search "
-        "message ID for audio_only. Use normalized_staged with metadata Operation, manifest digest and track "
-        "ID unless audio_only is explicitly requested. Transfer retries share the timeout. "
-        "Track album progress, report chosen recording, attributed tier, tradeoffs and pending "
-        "tracks. Continue independent tracks when blocked.",
+        "Match recording, edition and candidate page. Compare available tiers; a failed selection "
+        "does not exclude other candidates. Never fetch to bypass inspection. Prefer inspect_ref; "
+        "direct fetch requires the current search, candidate, index and tier. Bind normalized_staged "
+        "to the release manifest and track ID. Explicit audio_only also needs the search message ID.",
     ),
     "rating": (
         "Assess Explicit or Clean evidence",
@@ -111,19 +91,10 @@ TOPICS = {
     "import": (
         "Stage and publish an authorized acquisition",
         ("library.import.prepare", "library.import", "navidrome.verify"),
-        "Use full contracts for nested inputs. Prefer download_ref. For the explicit fallback "
-        "bind temporary_file.temporary_file_id to the matching metadata Operation, manifest "
-        "digest and provider track ID. Check existing lyrics and artwork before "
-        "upgrading even across paths. Select an existing cover_source or lyrics_source when "
-        "appropriate. Choose canonical lyrics, bound translation or an evidenced status. "
-        "Treat unknown and unchecked separately. Override album artist only if established. "
-        "Review source, staged hash, target, metadata, resource losses, warnings and skipped "
-        "items. Confirm the bound target and artifact at approval. Resolve replacement_decision_required "
-        "before another write. For an explicitly authorized same-path switch, retain the moved "
-        "original as backup through readback and visibility checks. Successful publication "
-        "consumes staging and the source download. Use the published file for further edits. "
-        "Publication already verifies file hash, metadata, lyrics and artwork; do not repeat those reads "
-        "unless investigating a discrepancy. Recheck index visibility separately when relevant, without resubmitting import.",
+        "Review target, staged hash, metadata, warnings and resource changes. "
+        "Use explicit cover_source or lyrics_source for inheritance. A same-path collision "
+        "requires preserving the original. Publishing consumes staging and the source download; "
+        "index lag is not a reason to republish.",
     ),
     "manage": (
         "Move or permanently delete library files",
@@ -194,12 +165,9 @@ def topic_view(guide: dict[str, Any], topic: str) -> dict[str, Any]:
         return {
             **result,
             "level": "L0",
-            "purpose": "Search, verify and manage the authorized personal music library.",
-            "find": (
-                "navidrome.search(query) → library.read(index_song_id) for live evidence. "
-                "Index misses do not prove absence. Default reads include lyric and cover summaries; "
-                "not_requested is not absent. For edits use the search member as target."
-            ),
+            "purpose": "Authorized personal music library.",
+            "find": "navidrome.search(query) → library.read(index_song_id). Index misses are inconclusive. "
+                    "Default reads include lyrics and cover summaries; not_requested ≠ absent.",
             "lookup": "/actions?names=navidrome.search&view=compact",
             "lookup_and_read": "/actions?names=navidrome.search,library.read&view=compact",
             "quick_read": {
@@ -214,9 +182,8 @@ def topic_view(guide: dict[str, Any], topic: str) -> dict[str, Any]:
             "topics": {name: {"for": entry[0], "get": topic_path(name)} for name, entry in TOPICS.items()},
             "catalog": guide["discovery"]["catalog"],
             "contracts": "L1 topics → contracts_batch (L2) → full_contract (L3).",
-            "policy": "Discussion stays read-only. Require explicit intent for downloads, writes and "
-                      "overwrites, separate explicit authorization for permanent deletion and live "
-                      "approval policy throughout. Resolve significant identity or target ambiguity first.",
+            "policy": "Read-only discussion. Downloads, writes and overwrites need explicit intent; "
+                      "permanent deletion needs separate explicit authorization. Live approval policy applies.",
             "execution": topic_path("execution"),
             "when_ready": "Read execution for writes or recovery. Protect approval URLs.",
             "complete_protocol": "/protocol",

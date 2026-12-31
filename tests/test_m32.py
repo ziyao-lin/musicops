@@ -6,11 +6,10 @@ import hashlib
 from fastapi.testclient import TestClient
 from mutagen.flac import FLAC
 
-from conftest import HEADERS, TOKEN, approve, submit, wait_for_operation
+from conftest import HEADERS, TOKEN, approve, submit, tone, wait_for_operation
 from musicops.api import create_app
 from musicops.library import LibraryInspector
 from test_discovery_selection import ARTIST, FILE, TITLE, search, setup_service, target_for
-from test_m31_lyrics_tag_consistency import tone
 from test_staged_import import _app, _audio_fixture, _metadata_fetch, _seed_download
 
 

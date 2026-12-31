@@ -56,7 +56,12 @@ def resource_diff(before: dict, after: dict) -> dict:
 
 def edit_diff(before: dict, after: dict) -> dict:
     for observed in (before, after):
-        if (not observed.get("ok") or observed.get("warnings")
+        # Native FLAC blocks can be verified byte-for-byte even when the
+        # artwork signature is unknown. Other read failures are inconclusive.
+        warnings = observed.get("warnings") or []
+        if "picture_fingerprints" in observed:
+            warnings = [w for w in warnings if w["code"] != "cover_image_invalid"]
+        if (not observed.get("ok") or warnings
                 or "tag_fingerprints" not in observed or not observed.get("audio")):
             return {"status": "incomplete"}
     return {"status": "observed", **resource_diff(inventory(before), inventory(after))}

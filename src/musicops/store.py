@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
-from musicops.operation_types import OperationStatus
+from musicops.operation_types import OperationStatus, TERMINAL_OPERATION_STATUSES
 
 
 DEFAULT_PAYLOAD_TTL_SECONDS = 30 * 24 * 60 * 60
@@ -389,6 +389,8 @@ class MusicOpsStore:
         expires_at = 0.0
         with self._connect() as con:
             con.execute("BEGIN IMMEDIATE")
+            if con.execute("SELECT 1 FROM operations WHERE request_id = ?", (request_id,)).fetchone():
+                raise RequestConflict("request_id_reused_with_different_intent")
             existing = con.execute("SELECT * FROM approvals WHERE request_id = ?", (request_id,)).fetchone()
             if existing is not None:
                 if (
@@ -500,17 +502,19 @@ class MusicOpsStore:
         operation_id = _id("op")
         with self._connect() as con:
             con.execute("BEGIN IMMEDIATE")
+            approval_id = approval["approval_id"] if approval else None
+            reserved = con.execute("SELECT id FROM approvals WHERE request_id = ?", (request_id,)).fetchone()
+            if reserved and reserved["id"] != approval_id:
+                raise RequestConflict("request_id_reused_with_different_intent")
             existing = con.execute("SELECT * FROM operations WHERE request_id = ?", (request_id,)).fetchone()
             if existing is not None:
-                if existing["action"] != action or existing["input_json"] != _json(input):
+                if existing["action"] != action or existing["input_json"] != _json(input) or existing["approval_id"] != approval_id:
                     con.execute("ROLLBACK")
                     raise RequestConflict("request_id_reused_with_different_intent")
                 con.execute("COMMIT")
                 return self._operation_from_row(existing), True
 
-            approval_id = None
             if approval is not None:
-                approval_id = str(approval["approval_id"])
                 row = con.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
                 if row is None:
                     con.execute("ROLLBACK")
@@ -530,6 +534,13 @@ class MusicOpsStore:
                 if row["action_contract_digest"] != approval["action_contract_digest"]:
                     con.execute("ROLLBACK")
                     raise ApprovalError("approval_action_contract_changed")
+                intent = self.canonical_sha256({
+                    "action": action, "input": input, "preview": _load(row["preview_json"], {}),
+                    "action_schema_digest": row["action_schema_digest"],
+                    "action_contract_digest": row["action_contract_digest"],
+                })
+                if row["intent_sha256"] != intent:
+                    raise ApprovalError("approval_intent_mismatch")
                 approved_at = float(approval["approved_at"])
                 if approved_at < float(row["created_at"]) or approved_at > now + 60:
                     con.execute("ROLLBACK")
@@ -797,79 +808,64 @@ class MusicOpsStore:
         return True
 
     def requeue(self, operation_id: str, worker_id: str, *, reason: str) -> OperationRecord:
-        now = time.time()
-        with self._connect() as con:
-            con.execute("BEGIN IMMEDIATE")
-            con.execute(
-                """
-                UPDATE operations SET status = 'queued', lease_owner = NULL, lease_expires_at = NULL,
-                    updated_at = ?, error_json = ?
-                WHERE id = ? AND status = 'running' AND lease_owner = ?
-                """,
-                (now, _json({"code": reason}), operation_id, worker_id),
-            )
-            con.execute("DELETE FROM resource_locks WHERE operation_id = ?", (operation_id,))
-            con.execute(
-                "INSERT INTO operation_events(operation_id, event_type, payload_json, created_at) VALUES (?, 'requeued', ?, ?)",
-                (operation_id, _json({"reason": reason}), now),
-            )
-            row = con.execute("SELECT * FROM operations WHERE id = ?", (operation_id,)).fetchone()
-            con.execute("COMMIT")
-        if row is None:
-            raise ValueError("operation_not_found")
-        return self._operation_from_row(row)
+        return self._transition(operation_id, "queued", worker_id, error={"code": reason})
 
     def finish(
-        self,
-        operation_id: str,
-        *,
-        status: str,
-        result: dict[str, Any] | None = None,
-        error: dict[str, Any] | None = None,
-        worker_id: str | None = None,
+        self, operation_id: str, *, status: str, result: dict[str, Any] | None = None,
+        error: dict[str, Any] | None = None, worker_id: str | None = None,
     ) -> OperationRecord:
-        if status not in {item.value for item in OperationStatus}:
+        if status not in TERMINAL_OPERATION_STATUSES:
             raise ValueError("invalid_operation_status")
-        now = time.time()
-        with self._connect() as con:
-            con.execute("BEGIN IMMEDIATE")
-            params: list[Any] = [status, _json(result) if result is not None else None, _json(error) if error is not None else None, now, now, operation_id]
-            owner_clause = ""
-            if worker_id:
-                owner_clause = " AND lease_owner = ?"
-                params.append(worker_id)
-            con.execute(
-                f"""
-                UPDATE operations SET status = ?, result_json = ?, error_json = ?, lease_owner = NULL,
-                    lease_expires_at = NULL, updated_at = ?, completed_at = ?
-                WHERE id = ?{owner_clause}
-                """,  # noqa: S608
-                params,
-            )
-            con.execute("DELETE FROM resource_locks WHERE operation_id = ?", (operation_id,))
-            con.execute(
-                "INSERT INTO operation_events(operation_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?)",
-                (operation_id, status, _json({"error": error} if error else {}), now),
-            )
-            row = con.execute("SELECT * FROM operations WHERE id = ?", (operation_id,)).fetchone()
-            con.execute("COMMIT")
-        if row is None:
-            raise ValueError("operation_not_found")
-        return self._operation_from_row(row)
+        return self._transition(operation_id, status, worker_id, result=result, error=error)
 
     def cancel(self, operation_id: str) -> OperationRecord:
-        current = self.get_operation(operation_id)
-        if current is None:
-            raise ValueError("operation_not_found")
-        if current.status == OperationStatus.QUEUED.value:
-            return self.finish(operation_id, status=OperationStatus.CANCELLED.value)
-        if current.status == OperationStatus.RUNNING.value:
-            if not self.is_cancel_requested(operation_id):
-                self.append_operation_event(operation_id, "cancel_requested", {"requested_at": time.time()})
-            refreshed = self.get_operation(operation_id)
-            assert refreshed is not None
-            return refreshed
-        raise ValueError("operation_not_cancellable")
+        return self._transition(operation_id, "cancelled", None)
+
+    def _transition(
+        self, operation_id: str, status: str, worker_id: str | None, *,
+        result: dict | None = None, error: dict | None = None, recover: bool = False,
+    ) -> OperationRecord:
+        # State, ownership, event and lock release must agree even if another
+        # worker claimed or renewed this operation since the caller observed it.
+        with self._connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            row = con.execute("SELECT * FROM operations WHERE id = ?", (operation_id,)).fetchone()
+            if row is None:
+                raise ValueError("operation_not_found")
+            current = self._operation_from_row(row)
+            now = time.time()
+            if recover:
+                if current.status != "running" or current.lease_expires_at is None or current.lease_expires_at >= now:
+                    return current
+                if current.attempts >= current.max_attempts:
+                    status = "uncertain"
+            elif worker_id is not None:
+                if current.status != "running" or current.lease_owner != worker_id:
+                    return current
+            elif status == "cancelled" and current.status == "running":
+                con.execute("""
+                    INSERT INTO operation_events(operation_id, event_type, payload_json, created_at)
+                    SELECT ?, 'cancel_requested', ?, ? WHERE NOT EXISTS (
+                        SELECT 1 FROM operation_events WHERE operation_id = ? AND event_type = 'cancel_requested')
+                """, (operation_id, _json({"requested_at": now}), now, operation_id))
+                return current
+            elif current.status != "queued":
+                raise ValueError("operation_not_cancellable" if status == "cancelled" else "operation_not_queued")
+
+            con.execute("""
+                UPDATE operations SET status = ?, result_json = ?, error_json = ?, lease_owner = NULL,
+                    lease_expires_at = NULL, updated_at = ?, completed_at = ? WHERE id = ?
+            """, (status, _json(result) if result is not None else None, _json(error) if error else None,
+                  now, None if status == "queued" else now, operation_id))
+            con.execute("DELETE FROM resource_locks WHERE operation_id = ?", (operation_id,))
+            event, payload = status, {"error": error} if error else {}
+            if status == "queued":
+                event, payload = "requeued", {"reason": error["code"]}
+            con.execute(
+                "INSERT INTO operation_events(operation_id, event_type, payload_json, created_at) VALUES (?, ?, ?, ?)",
+                (operation_id, event, _json(payload), now),
+            )
+            return self._operation_from_row(con.execute("SELECT * FROM operations WHERE id = ?", (operation_id,)).fetchone())
 
     def expired_running_operations(self, *, now: float | None = None) -> list[OperationRecord]:
         at = time.time() if now is None else now
@@ -881,32 +877,23 @@ class MusicOpsStore:
         return [self._operation_from_row(row) for row in rows]
 
     def recover_expired(self, operation_id: str, *, safe_to_retry: bool) -> OperationRecord:
-        current = self.get_operation(operation_id)
-        if current is None:
-            raise ValueError("operation_not_found")
-        target = "queued" if safe_to_retry and current.attempts < current.max_attempts else "uncertain"
-        now = time.time()
+        return self._transition(operation_id, "queued" if safe_to_retry else "uncertain", None, recover=True,
+                                error={"code": "worker_lease_expired", "safe_to_retry": safe_to_retry})
+
+    def verified_moves(self, path: str, digest: str) -> Iterable[tuple[str, str]]:
+        """Select matching retained rows, including verified items in partial batches."""
         with self._connect() as con:
-            con.execute("BEGIN IMMEDIATE")
-            con.execute(
-                """
-                UPDATE operations SET status = ?, lease_owner = NULL, lease_expires_at = NULL,
-                    error_json = ?, updated_at = ?, completed_at = ?
-                WHERE id = ? AND status = 'running'
-                """,
-                (
-                    target,
-                    _json({"code": "worker_lease_expired", "safe_to_retry": safe_to_retry}),
-                    now,
-                    None if target == "queued" else now,
-                    operation_id,
-                ),
-            )
-            con.execute("DELETE FROM resource_locks WHERE operation_id = ?", (operation_id,))
-            row = con.execute("SELECT * FROM operations WHERE id = ?", (operation_id,)).fetchone()
-            con.execute("COMMIT")
-        assert row is not None
-        return self._operation_from_row(row)
+            rows = con.execute("""
+                SELECT id, result_json FROM operations
+                WHERE action = 'library.move' AND status IN ('succeeded', 'failed')
+                    AND instr(result_json, ?) > 0 ORDER BY created_at DESC
+            """, (digest,))
+            for row in rows:
+                for item in _load(row["result_json"], {}).get("results", []):
+                    target = item.get("target_file_path")
+                    if (item.get("verified") and item.get("file_path") == path and item.get("sha256") == digest
+                            and isinstance(target, str) and target):
+                        yield row["id"], target
 
     def create_temporary_file(
         self,
@@ -992,7 +979,7 @@ class MusicOpsStore:
                 deleted_files += 1
 
             operations = con.execute(
-                "SELECT * FROM operations WHERE payload_expires_at <= ?",
+                "SELECT * FROM operations WHERE status NOT IN ('queued','running') AND payload_expires_at <= ?",
                 (at,),
             ).fetchall()
             for row in operations:
@@ -1060,7 +1047,9 @@ class MusicOpsStore:
             max_attempts=int(row["max_attempts"]),
             lease_owner=row["lease_owner"],
             lease_expires_at=row["lease_expires_at"],
-            payload_expires_at=float(row["payload_expires_at"]),
+            # The legacy scrub sentinel suppresses repeated cleanup; it is
+            # not renewed authorization to resolve an expired resource.
+            payload_expires_at=0.0 if row["payload_expires_at"] == NEVER_EXPIRES_AT else float(row["payload_expires_at"]),
             created_at=float(row["created_at"]),
             updated_at=float(row["updated_at"]),
             started_at=row["started_at"],

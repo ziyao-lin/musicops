@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import json
 from pathlib import Path
 import re
 import shutil
@@ -15,13 +14,9 @@ from musicops.identity import compare_track_identities, identity_compatible as _
 from musicops.library import LibraryInspector
 from musicops.agent_translation import assemble_bilingual_lrc, validate_canonical_sha256
 from musicops.resources import inventory, resource_diff
-from musicops.resource_refs import _read_file_resource, cover_resource, lyrics_resource, succeeded_source
+from musicops.resource_refs import _read_file_resource, bound_manifest_track, cover_resource, lyrics_resource, succeeded_source
 from musicops.store import OperationRecord
 from musicops.vmomo import file_facts
-
-
-def _canonical_json(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
 def _require_record(context: ActionContext, operation_id: str, *, actions: set[str]) -> OperationRecord:
@@ -33,6 +28,8 @@ def _require_record(context: ActionContext, operation_id: str, *, actions: set[s
             "evidence_operation_action_mismatch",
             detail={"operation_id": operation_id, "expected_actions": sorted(actions), "actual_action": operation.action},
         )
+    if operation.payload_expires_at <= time.time():
+        raise ActionFailure("resource_expired", detail={"operation_id": operation_id})
     return operation
 
 
@@ -283,18 +280,8 @@ def _metadata_manifest_for_staging(context: ActionContext, model: Any) -> tuple[
     operation = _require_record(context, model.metadata_operation_id, actions={"metadata.fetch"})
     if operation.status != "succeeded" or not operation.result:
         raise ActionFailure("metadata_fetch_not_succeeded", detail={"operation_id": operation.id, "status": operation.status})
-    result = operation.result
-    manifest = result.get("manifest") or {}
-    actual_sha256 = hashlib.sha256(_canonical_json(manifest).encode("utf-8")).hexdigest()
-    if actual_sha256 != model.manifest_sha256.lower() or str(result.get("manifest_sha256") or "").lower() != actual_sha256:
-        raise ActionFailure("manifest_sha256_mismatch")
-    matching = [
-        row for row in list(manifest.get("tracks") or [])
-        if str(row.get("provider_track_id") or "") == model.provider_track_id
-    ]
-    if len(matching) != 1:
-        raise ActionFailure("manifest_track_identity_not_unique", detail={"provider_track_id": model.provider_track_id})
-    return manifest, matching[0], result.get("cover") or {}
+    manifest, track, _ = bound_manifest_track(operation, model)
+    return manifest, track, operation.result.get("cover") or {}
 
 
 def _content_rating_for_staging(context: ActionContext, model: Any, *, source_record: Any, track: dict[str, Any]) -> dict[str, Any]:
@@ -444,17 +431,10 @@ def _recovery_points(context: ActionContext, audit: dict) -> list[dict]:
         if snapshot.get("sha256") == digest:
             points.append({**original, "state": "in_place"})
             continue
-        moves = context.store.list_operations(action="library.move", status="succeeded", limit=100)
-        for move in moves:
-            for item in (move.result or {}).get("results", []):
-                if (item.get("verified") and item.get("file_path") == path and item.get("sha256") == digest
-                        and context.library_inspector.file_snapshot(item["target_file_path"]).get("sha256") == digest):
-                    points.append({**original, "state": "moved", "move_operation_id": move.id,
-                                   "backup_file_path": item["target_file_path"]})
-                    break
-            else:
-                continue
-            break
+        for move_id, backup in context.store.verified_moves(path, digest):
+            if context.library_inspector.file_snapshot(backup).get("sha256") == digest:
+                points.append({**original, "state": "moved", "move_operation_id": move_id, "backup_file_path": backup})
+                break
         else:
             raise ActionFailure("original_changed_or_backup_unverified", detail=original,
                                 suggested_action="Check the original and its verified move; re-prepare from current evidence.")

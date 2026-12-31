@@ -1,32 +1,16 @@
+import hashlib
 import shutil
-import subprocess
 
 import pytest
 from fastapi.testclient import TestClient
 from mutagen.flac import FLAC, Picture
 from mutagen.id3 import ID3, TIT2
 
-from conftest import HEADERS, TOKEN, approve, submit, wait_for_operation
+from conftest import HEADERS, TOKEN, approve, pcm, submit, tone, wait_for_operation
 from musicops import library
 from musicops.api import create_app
 from musicops.navidrome import NavidromeClient
-
-
-def audio_file(path):
-    ffmpeg = shutil.which("ffmpeg")
-    if not ffmpeg:
-        pytest.skip("ffmpeg is required for real audio tag fixtures")
-    subprocess.run(
-        [ffmpeg, "-v", "error", "-f", "lavfi", "-i", "sine=frequency=600:duration=0.25", str(path)],
-        check=True,
-    )
-    return path
-
-
-def pcm(path):
-    return subprocess.check_output(
-        ["ffmpeg", "-v", "error", "-i", str(path), "-c:a", "pcm_s16le", "-f", "s16le", "-"],
-    )
+from test_discovery_selection import COVER
 
 
 def operation(client, action, data, request_id):
@@ -38,7 +22,7 @@ def operation(client, action, data, request_id):
 def test_real_file_and_index_date_action_chain(tmp_path, monkeypatch):
     music = tmp_path / "music"
     music.mkdir()
-    path = audio_file(music / "target.flac")
+    path = tone(music / "target.flac")
     audio = FLAC(path)
     initial = {"album":"Release", "date":"2006", "title":"Target", "artist":"Artist; Guest",
                "albumartist":"Artist", "tracknumber":"1", "discnumber":"1",
@@ -119,7 +103,7 @@ def test_real_file_and_index_date_action_chain(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("version", [3, 4])
 def test_mp3_release_date_preserves_original_id3_version(tmp_path, version):
-    path = audio_file(tmp_path / "fixture.mp3")
+    path = tone(tmp_path / "fixture.mp3")
     tags = ID3()
     tags.add(TIT2(encoding=3, text="Keep title"))
     tags.save(path, v2_version=version)
@@ -141,7 +125,7 @@ def test_mp3_release_date_preserves_original_id3_version(tmp_path, version):
 
 
 def test_flac_removal_and_failed_staging_leave_original_intact(tmp_path, monkeypatch):
-    path = audio_file(tmp_path / "fixture.flac")
+    path = tone(tmp_path / "fixture.flac")
     inspector = library.LibraryInspector(tmp_path)
     patch = {"file_path":path.name, "fields":{"date":"2006-09-04", "release_date":"2006-09-04"}}
     assert inspector.metadata_patch(patches=[patch])["tag_verified"]
@@ -160,3 +144,122 @@ def test_flac_removal_and_failed_staging_leave_original_intact(tmp_path, monkeyp
     assert inspector.metadata_patch(patches=[patch])["ok"] is False
     assert path.read_bytes() == original
     assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("mode", ["strict", "personal_auto"])
+def test_position_patch_http_roundtrip(tmp_path, mode):
+    files = [tone(tmp_path / f"tone.{ext}") for ext in ("mp3", "m4a", "flac")]
+    original = [pcm(path) for path in files]
+    inspector = library.LibraryInspector(tmp_path)
+    app = create_app(tmp_path / "state", TOKEN, library_inspector=inspector, mutation_mode=mode)
+    expected = {}
+    with TestClient(app) as client:
+        for step, fields in enumerate([
+            {"track_number": 12, "track_total": 17, "disc_number": 1, "disc_total": 2},
+            {"track_total": 18, "disc_total": 3},
+            {"track_number": 13, "disc_number": 2},
+            {"track_number": "", "disc_total": ""},
+            {"track_total": "", "disc_number": ""},
+        ]):
+            expected.update({k: str(v) for k, v in fields.items()})
+            data = {"patches": [{"file_path": path.name, "fields": fields} for path in files]}
+            response = submit(client, "library.update_metadata", data, f"positions-{step}").json()
+            if mode == "strict":
+                assert response["approval"]["preview"]["items"][0]["target"]["metadata"] == fields
+                op = approve(client, response["approval"]["approval_id"], f"apply-positions-{step}")
+            else:
+                op = wait_for_operation(client, response["operation"]["operation_id"])
+            assert op["status"] == "succeeded", op
+            for index, row in enumerate(op["result"]["results"]):
+                assert row["verified"] and row["index"] == index
+                assert row["after"]["metadata"] == {k: v for k, v in expected.items() if v}
+                assert row["after"]["sha256"] == hashlib.sha256(files[index].read_bytes()).hexdigest()
+    assert [pcm(path) for path in files] == original
+
+
+@pytest.mark.parametrize("writer", ["metadata", "lyrics", "cover"])
+@pytest.mark.parametrize("damage", ["artist", "private", "audio"])
+def test_unrequested_change_never_published(tmp_path, monkeypatch, writer, damage):
+    path = tone(tmp_path / "fixture.flac")
+    tags = FLAC(path)
+    tags["artist"], tags["private"] = "Owner", ["a", "b"]
+    tags.save()
+    original = path.read_bytes()
+    inspector = library.LibraryInspector(tmp_path)
+    name = "_write_metadata_fields" if writer == "metadata" else f"_write_{writer}_tag"
+    write = getattr(library, name)
+
+    def corrupt(copy, *args):
+        write(copy, *args)
+        tags = FLAC(copy)
+        if damage == "audio":
+            tags.info.sample_rate = 22050
+        else:
+            del tags[damage]
+        tags.save()
+
+    monkeypatch.setattr(library, name, corrupt)
+    if writer == "metadata":
+        patch = {"file_path": path.name, "fields": {"title": "Edited"}}
+        row, = inspector.metadata_patch(patches=[patch])["results"]
+    elif writer == "lyrics":
+        row = inspector.lyrics_write(file_path=path.name, lyrics="fixture",
+                                     lyrics_sha256=hashlib.sha256(b"fixture").hexdigest())
+    else:
+        row = inspector.cover_write(file_path=path.name, cover_data=COVER, media_type="image/png",
+                                    cover_sha256=hashlib.sha256(COVER).hexdigest())
+    assert not row["ok"] and not row["verified"] and not row["applied"]
+    assert row["candidate_diff"]["status"] == "observed"
+    assert path.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_packed_flac_and_stale_candidate(tmp_path, monkeypatch):
+    path = tone(tmp_path / "packed.flac")
+    tags = FLAC(path)
+    tags["tracknumber"] = "01/17"
+    tags.save()
+    inspector = library.LibraryInspector(tmp_path)
+    patch = {"file_path": path.name, "fields": {"track_number": "02"}}
+    assert inspector.metadata_patch(patches=[patch])["verified"]
+    assert FLAC(path)["tracknumber"] == ["02/17"]
+    write = library._write_metadata_fields
+
+    def concurrent_edit(copy, fields):
+        write(copy, fields)
+        tags = FLAC(path)
+        tags["artist"] = "Concurrent edit"
+        tags.save()
+
+    monkeypatch.setattr(library, "_write_metadata_fields", concurrent_edit)
+    patch["fields"] = {"track_total": "18"}
+    row, = inspector.metadata_patch(patches=[patch])["results"]
+    assert row["error_type"] == "stale_approval"
+    assert FLAC(path)["artist"] == ["Concurrent edit"]
+    assert FLAC(path)["tracknumber"] == ["02/17"]
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_owner_preserving_copy_and_rollback(tmp_path, monkeypatch, fail):
+    path = tone(tmp_path / "tone.mp3")
+    staged = tmp_path / "candidate"
+    staged.write_bytes(b"replacement")
+    original = path.read_bytes()
+    inode = path.stat().st_ino
+    copy = shutil.copyfileobj
+
+    def interrupt(src, dest):
+        if src.name == str(staged):
+            dest.write(b"partial")
+            raise OSError("interrupted")
+        copy(src, dest)
+
+    args = staged, path, hashlib.sha256(original).hexdigest(), hashlib.sha256(staged.read_bytes()).hexdigest()
+    if fail:
+        monkeypatch.setattr(shutil, "copyfileobj", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            library._copy_back(*args)
+    else:
+        library._copy_back(*args)
+    assert path.read_bytes() == (original if fail else staged.read_bytes())
+    assert path.stat().st_ino == inode and not list(tmp_path.glob(".musicops-*"))
