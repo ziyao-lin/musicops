@@ -313,6 +313,9 @@ def create_app(
                         if key in result.payload
                     },
                 }
+            if result_failed and any(item.get("uncertain") for item in result.payload.get("results", []) if isinstance(item, dict)):
+                result_status = OperationStatus.UNCERTAIN.value
+                result_error["uncertain"] = True
             store.finish(
                 operation.id,
                 status=result_status,
@@ -712,33 +715,33 @@ def create_app(
                 },
             )
         normalized_input = _normalized_input(action.name, validated)
-        availability, reason = action.availability(context)
-        if availability == "unavailable":
-            return JSONResponse(status_code=503, content={"ok": False, "detail": "action_unavailable", "reason": reason})
         try:
             existing = store.get_operation_by_request_id(request.request_id)
             if existing is not None:
-                if existing.action != action.name or existing.input != normalized_input:
+                if existing.action != action.name or store.canonical_sha256(existing.input) != store.canonical_sha256(normalized_input):
                     raise RequestConflict("request_id_reused_with_different_intent")
                 return JSONResponse(
                     status_code=200,
                     content={"ok": True, "reused": True, "operation": operation_payload(existing)},
                 )
+            existing_approval = store.get_approval_by_request_id(request.request_id)
+            if existing_approval is not None:
+                if (
+                    existing_approval.action != action.name
+                    or store.canonical_sha256(existing_approval.input) != store.canonical_sha256(normalized_input)
+                    or existing_approval.action_schema_digest != action.schema_digest()
+                    or existing_approval.action_contract_digest != action.contract_digest()
+                ):
+                    raise RequestConflict("request_id_reused_with_different_intent")
+                return JSONResponse(content={
+                    "ok": True, "reused": True, "approval_required": True,
+                    "approval": approval_payload(existing_approval),
+                })
+            availability, reason = action.availability(context)
+            if availability == "unavailable":
+                return JSONResponse(status_code=503, content={"ok": False, "detail": "action_unavailable", "reason": reason})
             if action.requires_approval and mutation_mode == "strict":
                 assert action.preview is not None
-                existing_approval = store.get_approval_by_request_id(request.request_id)
-                if existing_approval is not None:
-                    if (
-                        existing_approval.action != action.name
-                        or existing_approval.input != normalized_input
-                        or existing_approval.action_schema_digest != action.schema_digest()
-                        or existing_approval.action_contract_digest != action.contract_digest()
-                    ):
-                        raise RequestConflict("request_id_reused_with_different_intent")
-                    return JSONResponse(content={
-                        "ok": True, "reused": True, "approval_required": True,
-                        "approval": approval_payload(existing_approval),
-                    })
                 preview = action.preview(context, validated)
                 approval, reused = store.create_approval(
                     action=action.name,

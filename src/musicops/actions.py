@@ -600,6 +600,8 @@ class MetadataPatchItem(LibraryMutationTarget):
 
     @model_validator(mode="after")
     def validate_release_date(self) -> "MetadataPatchItem":
+        if any(type(value) not in (str, int) for value in self.fields.values()):
+            raise ValueError("invalid_metadata_value")
         if self.fields.keys() - ALLOWED_METADATA_PATCH_FIELDS:
             raise ValueError("unsupported_metadata_fields")
         if not self.fields and self.metadata_source is None:
@@ -1294,21 +1296,10 @@ def _download_binding_for_fetch(context: ActionContext, model: DownloadFetchInpu
         raise ActionFailure("metadata_operation_action_mismatch")
     if metadata.status != "succeeded" or not metadata.result:
         raise ActionFailure("metadata_operation_not_succeeded", detail={"status": metadata.status})
-    manifest = dict(metadata.result.get("manifest") or {})
-    actual_manifest_sha256 = hashlib.sha256(_canonical_json(manifest).encode("utf-8")).hexdigest()
-    if (
-        actual_manifest_sha256 != model.manifest_sha256.lower()
-        or str(metadata.result.get("manifest_sha256") or "").lower() != actual_manifest_sha256
-    ):
-        raise ActionFailure("manifest_sha256_mismatch")
-    tracks = [
-        dict(track)
-        for track in list(manifest.get("tracks") or [])
-        if str(track.get("provider_track_id") or "") == model.provider_track_id
-    ]
-    if len(tracks) != 1:
-        raise ActionFailure("manifest_track_identity_not_unique", detail={"provider_track_id": model.provider_track_id})
-    identity_match = compare_track_identities(tracks[0], candidate)
+    from musicops.resource_refs import bound_manifest_track
+
+    _, track, actual_manifest_sha256 = bound_manifest_track(metadata, model)
+    identity_match = compare_track_identities(track, candidate)
     warnings = [] if identity_match["compatible"] else [{
         "code": "identity_comparison_warning",
         "identity_match": identity_match,
@@ -1322,7 +1313,7 @@ def _download_binding_for_fetch(context: ActionContext, model: DownloadFetchInpu
         "metadata_operation_id": metadata.id,
         "manifest_sha256": actual_manifest_sha256,
         "provider_track_id": model.provider_track_id,
-        "canonical_track": tracks[0],
+        "canonical_track": track,
         "identity_match": identity_match,
         "warnings": warnings,
     }
@@ -1951,9 +1942,11 @@ def _update_metadata(context: ActionContext, operation: OperationRecord, model: 
             except ActionFailure as exc:
                 results.append(_resource_failure(index, patch.file_path, exc))
                 continue
-        result = context.library_inspector.metadata_patch(patches=[{"file_path": patch.file_path, "fields": fields}], apply=True)
+        result = context.library_inspector.metadata_patch(patches=[{
+            "file_path": patch.file_path, "fields": fields, "expected_sha256": expected.get("sha256"),
+        }], apply=True)
         row = (result.get("results") or [result])[0]
-        results.append({"index": index, **row, **({"resource_source": source} if source else {})})
+        results.append({**row, "index": index, **({"resource_source": source} if source else {})})
     return _finish_batch(context, results)
 
 
@@ -1966,15 +1959,12 @@ def _update_lyrics(context: ActionContext, operation: OperationRecord, model: Up
             results.append({"ok": False, "index": index, "file_path": item.file_path, "error": "stale_approval"})
             continue
         row_preview = _preview_item(preview, index)
-        if item.lyrics_source:
-            try:
-                lyrics, lyrics_sha256, source = _resolved_update_lyrics(context, item)
-                _check_bound_source(source, row_preview)
-            except ActionFailure as exc:
-                results.append(_resource_failure(index, item.file_path, exc))
-                continue
-        else:
+        try:
             lyrics, lyrics_sha256, source = _resolved_update_lyrics(context, item)
+            _check_bound_source(source, row_preview)
+        except ActionFailure as exc:
+            results.append(_resource_failure(index, item.file_path, exc))
+            continue
         expected_sha256 = str((row_preview.get("target") or {}).get("lyrics_sha256") or "")
         if not expected_sha256 or lyrics_sha256 != expected_sha256:
             results.append({"ok": False, "index": index, "file_path": item.file_path, "error": "stale_lyrics_payload"})
@@ -1985,13 +1975,13 @@ def _update_lyrics(context: ActionContext, operation: OperationRecord, model: Up
             lyrics_sha256=lyrics_sha256,
             reason="approved_musicops_operation",
             apply=True,
-            **({"verify_exact": True} if source else {}),
+            expected_sha256=expected.get("sha256"),
         )
         if MASK_PATTERN.search(lyrics):
             row.setdefault("warnings", []).append({"code": "lyrics_masks_preserved"})
         if source:
             row["resource_source"] = source
-        results.append({"index": index, **row})
+        results.append({**row, "index": index})
     return _finish_batch(context, results)
 
 
@@ -2026,8 +2016,9 @@ def _update_cover(context: ActionContext, operation: OperationRecord, model: Upd
             cover_data=cover_data,
             media_type=media_type,
             cover_sha256=digest,
+            expected_sha256=expected.get("sha256"),
         )
-        results.append({"index": index, **row, **({"resource_source": source} if source else {})})
+        results.append({**row, "index": index, **({"resource_source": source} if source else {})})
     return _finish_batch(context, results)
 
 

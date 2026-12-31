@@ -3,16 +3,7 @@
 ## Envelope
 
 ```json
-{
-  "action": "audio.transcribe",
-  "input": {
-    "file_path": "Artist/Album/Song.flac",
-    "start_seconds": 31.5,
-    "end_seconds": 38.0,
-    "quality": "balanced"
-  },
-  "request_id": "stt-song-window-001"
-}
+{"action":"library.read","input":{"file_path":"Song.flac"},"request_id":"read-song-001"}
 ```
 
 Start with authenticated `GET /protocol?topic=start` (L0). Choose a task (L1),
@@ -62,16 +53,8 @@ data-handling boundary.
 
 ### Ordinary discovery and direct selection
 
-Use one ordinary music search, `navidrome.search` with `query` (title, artist,
-album, or partial keywords). It returns Navidrome candidates without a physical
-tag scan, including e.g. Explicit suffix variants. The provider controls
-recall and order; typo tolerance is not guaranteed. Refine a query only when
-the candidates are insufficient. A miss describes the index, not every disk file.
-
-Choose a returned song ID. Use the indexed properties for routine questions
-when labeled as index evidence; use `library.read` with `source` (the search
-Operation ID and member ID) for live data such as lyrics. Do not repeat an
-exact search or locate the file first.
+Use `navidrome.search(query)` for indexed candidates. A miss only describes
+that query. Use `library.read` for live properties; no second search is needed.
 
 For explicit edits to metadata, lyrics or cover, each patch/item can use:
 
@@ -208,8 +191,8 @@ for transport recovery.
   Provider tier is a declaration, not a measurement or a mastering assessment.
 * Keep the original in place for a different destination. For same-path
   collisions use an authorized `library.move` to an unoccupied backup path.
-  Publication rechecks original hashes in place or at verified destinations
-  of the last 100 successful moves. On stale evidence inspect and prepare anew.
+  Publication rechecks original hashes in place or at retained verified move
+  destinations, including successful items from partially failed batches.
   Review `recovery_points` and file verification separately from index visibility.
   To recover, verify the backup digest, move any new file aside without
   overwriting, restore via an authorized move, then recheck the file and index.
@@ -217,35 +200,13 @@ for transport recovery.
 
 ## Normalized Import
 
-The normal import path is:
-
-1. Start with ordinary `navidrome.search` using `query` (title and/or artist).
-   Reuse its selected member; read the live file only when that evidence matters.
-   An index miss leaves physical presence unknown. Reserve `scope=complete`
-   tag scans for deliberate audits.
-2. Select one canonical release with `metadata.search` and `metadata.fetch`
-   only when acquisition remains necessary.
-3. Use `download.search` and select a recording. Prefer `inspect_ref` from
-   an accepted `download.inspect` when available. Otherwise supply the current
-   candidate binding and quality. Both routes to `download.fetch` require the
-   canonical metadata operation, manifest digest and track ID for normalized import.
-4. Resolve content rating and best-effort lyrics/translation/cover evidence.
-5. Call `library.import.prepare` with the successful `download.fetch` Operation
-   ID as `download_ref` to create one normalized staged artifact. The download
-   result exposes the file ID as `temporary_file.temporary_file_id`. The server
-   revalidates the temporary file and its manifest binding. The four explicit
-   binding fields remain supported for callers that supply them directly.
-6. Submit `library.import` with `staged_file_id` from
-   `staged_file.temporary_file_id`. The server binds the path and digest in
-   the preview. Legacy `target_file_path` and `manifest_sha256` are optional
-   assertions. Review the exact artifact when the policy requires approval.
-7. Inspect the publication read-back. Run `navidrome.verify` with
-   `expected_present: true` when playback visibility is requested or when
-   troubleshooting indexing.
-
-The library write is complete after its file and managed metadata read-back
-passes. Navidrome visibility may lag; do not repeat the import just because
-indexing is delayed.
+`download.fetch` binds the search candidate (or accepted `inspect_ref`) to
+a `metadata.fetch` manifest digest and track ID. Prefer the successful fetch
+Operation ID as `download_ref` for `library.import.prepare`; explicit bindings
+remain supported. Preparation resolves rating, metadata, lyrics and cover.
+Pass `staged_file.temporary_file_id` as `staged_file_id` to `library.import`.
+Optional path and digest assertions must match the preview. Index lag does
+not invalidate a verified publication.
 
 For `navidrome.verify`, an explicit `query` controls candidate retrieval.
 Otherwise an available `expected_metadata.title` is used, with the file path
@@ -299,10 +260,19 @@ credits, URLs and non-text SYLT data are not treated as text. A requested MP3
 lyric replacement updates USLT and existing recognized TXXX lyric-text aliases,
 preserving unrelated tags. Reads never rewrite existing files.
 
-Canonical metadata comes from a succeeded metadata operation, not filenames,
-model knowledge, or a mixture of releases. Update only fields in the approved
-preview. For masked lyrics, resolve every remaining mask through the documented
-`lyrics.resolve_masks` contract before translation or write-back.
+Metadata patches may combine literal text or integers with disjoint
+`metadata_source.fields`. Omission preserves the other half of track/disc
+pairs. Empty text clears a field; MP4 stores absent pair members as zero.
+`release_date` is independent of `date` (FLAC RELEASEDATE or ID3v2.4 TDRL).
+
+Metadata, lyrics and cover edits check a private copy against the full
+observed inventory before publishing. A rejected `candidate_diff` describes
+that copy, not the live file. Success requires matching final bytes and
+readback, not index visibility. This covers visible tags and known audio
+properties, not arbitrary container bytes or decoded audio equivalence.
+Same-owner edits use replacement; if owner preservation via chown is denied,
+single-link files use verified in-place copy with a rollback file. This path
+is not crash-atomic. Check uncertain outcomes before retrying.
 
 `library.album_metadata_audit` scans audio files directly and reports
 `scan_status`, counts, relative paths, readable metadata, read failures, and
@@ -330,9 +300,7 @@ authenticated URLs never appear in input or output.
 - `published_pending_visibility`: the library write passed readback but
   Navidrome visibility is not yet proven.
 
-After a successful library mutation, inspect read-back facts and verify
-Navidrome visibility. Deletion uses `expected_present: false` and is
-permanent.
+Deletion is permanent; use `expected_present: false` for its index check.
 
 
 ### Best-effort preparation and compatibility

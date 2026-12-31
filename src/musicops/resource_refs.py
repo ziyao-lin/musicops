@@ -193,10 +193,27 @@ def release_manifest(context: ActionContext, operation_id: str) -> tuple[dict[st
     return manifest, actual
 
 
+def bound_manifest_track(operation: OperationRecord, model: Any) -> tuple[dict, dict, str]:
+    """The same binding is required at download selection and normalized staging."""
+    if operation.payload_expires_at <= time.time():
+        raise ActionFailure("resource_expired", detail={"operation_id": operation.id})
+    result = operation.result or {}
+    manifest = result.get("manifest") or {}
+    digest = _digest(_canonical_json(manifest).encode("utf-8"))
+    if digest != model.manifest_sha256.lower() or digest != str(result.get("manifest_sha256") or "").lower():
+        raise ActionFailure("manifest_sha256_mismatch")
+    tracks = manifest.get("tracks") if isinstance(manifest, dict) else None
+    matches = [row for row in tracks if isinstance(row, dict)
+               and str(row.get("provider_track_id") or "") == model.provider_track_id] if isinstance(tracks, list) else []
+    if len(matches) != 1:
+        raise ActionFailure("manifest_track_identity_not_unique", detail={"provider_track_id": model.provider_track_id})
+    return manifest, matches[0], digest
+
+
 def metadata_resource(context: ActionContext, item: Any) -> tuple[dict[str, Any], dict[str, Any]]:
     source = item.metadata_source
     manifest, digest = release_manifest(context, source.operation_id)
-    matches = [track for track in manifest["tracks"] if track.get("provider_track_id") == source.provider_track_id]
+    matches = [track for track in manifest["tracks"] if str(track.get("provider_track_id") or "") == source.provider_track_id]
     if len(matches) != 1:
         raise ActionFailure("resource_metadata_track_ambiguous" if matches else "resource_metadata_track_missing",
                             detail={"operation_id": source.operation_id, "provider_track_id": source.provider_track_id})

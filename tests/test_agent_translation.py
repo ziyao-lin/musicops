@@ -161,6 +161,7 @@ class ExistingLyricsUpdateContractTests(unittest.TestCase):
     def make_context(self, *, canonical=None, source_status="succeeded", target_identity=None):
         canonical = canonical if canonical is not None else self.canonical
         source = SimpleNamespace(
+            payload_expires_at=float("inf"),
             id="lyrics-fetch-1",
             action="lyrics.fetch",
             status=source_status,
@@ -246,6 +247,7 @@ class ExistingLyricsUpdateContractTests(unittest.TestCase):
     def test_agent_update_rebuilds_from_bound_source_and_target_identity(self):
         canonical = "[00:01.00]first\n[00:01.00]second"
         source = SimpleNamespace(
+            payload_expires_at=float("inf"),
             id="lyrics-fetch-1",
             action="lyrics.fetch",
             status="succeeded",
@@ -323,6 +325,7 @@ class ExistingLyricsUpdateContractTests(unittest.TestCase):
         original_sha = hashlib.sha256(original.encode("utf-8")).hexdigest()
         resolved_sha = hashlib.sha256(resolved.encode("utf-8")).hexdigest()
         fetch = SimpleNamespace(
+            payload_expires_at=float("inf"),
             id="lyrics-fetch-1",
             action="lyrics.fetch",
             status="succeeded",
@@ -336,6 +339,7 @@ class ExistingLyricsUpdateContractTests(unittest.TestCase):
             },
         )
         resolution = SimpleNamespace(
+            payload_expires_at=float("inf"),
             id="lyrics-resolve-1",
             action="lyrics.resolve_masks",
             status="succeeded",
@@ -367,6 +371,7 @@ class ExistingLyricsUpdateContractTests(unittest.TestCase):
     def test_staging_path_assembles_translation_and_records_audit_hashes(self):
         context, source, _snapshot, _written = self.make_context()
         search = SimpleNamespace(
+            payload_expires_at=float("inf"),
             id="lyrics-search-1",
             action="lyrics.search",
             status="succeeded",
@@ -403,10 +408,12 @@ class ExistingLyricsUpdateContractTests(unittest.TestCase):
         resolved = "[00:01.00]masked word"
         resolved_sha = hashlib.sha256(resolved.encode("utf-8")).hexdigest()
         fetch = SimpleNamespace(
+            payload_expires_at=float("inf"),
             id="lyrics-fetch-1", action="lyrics.fetch", status="succeeded", input={},
             result={"canonical_lrc": original, "provider": "lrclib", "provider_id": "track-7"}, error=None,
         )
         resolution = SimpleNamespace(
+            payload_expires_at=float("inf"),
             id="lyrics-resolve-1", action="lyrics.resolve_masks", status="succeeded", input={}, error=None,
             result={
                 "resolution_status": "resolved", "canonical_source_operation_id": fetch.id,
@@ -461,12 +468,9 @@ class ExistingLyricsUpdateContractTests(unittest.TestCase):
         model = UpdateLyricsInput(items=[self.make_item()])
         preview = build_mutation_preview(context, model, action="library.update_lyrics")
         source.result["canonical_lrc"] = "[00:01.00]changed source\n[00:01.00]second"
-        with self.assertRaisesRegex(ActionFailure, "canonical_sha256_mismatch"):
-            _update_lyrics(
-                context,
-                SimpleNamespace(approval_id=None, mutation_plan=preview),
-                model,
-            )
+        result = _update_lyrics(context, SimpleNamespace(approval_id=None, mutation_plan=preview), model).payload
+        self.assertEqual(result["overall_status"], "failed")
+        self.assertEqual(result["results"][0]["error"], "canonical_sha256_mismatch")
         self.assertEqual(written, [])
 
     def test_preview_rejects_failed_canonical_source(self):

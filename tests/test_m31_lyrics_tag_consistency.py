@@ -2,13 +2,12 @@
 from __future__ import annotations
 
 import hashlib
-import subprocess
 
 import pytest
 from fastapi.testclient import TestClient
 from mutagen.id3 import ID3, TXXX, USLT, SYLT
 
-from conftest import HEADERS, TOKEN, approve, submit, wait_for_operation
+from conftest import HEADERS, TOKEN, approve, submit, tone, wait_for_operation
 from musicops.api import create_app
 from musicops.library import LibraryInspector
 
@@ -19,13 +18,6 @@ ALTERNATIVE = "\n".join(f"Different synthetic fixture line {i} " * 3 for i in ra
 
 def digest(text):
     return hashlib.sha256(text.encode()).hexdigest()
-
-
-def tone(path):
-    subprocess.run([
-        "ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
-        "-i", "sine=frequency=440:duration=0.1", str(path),
-    ], check=True)
 
 
 def dual_mp3(path, primary=PRIMARY, alternative=ALTERNATIVE):

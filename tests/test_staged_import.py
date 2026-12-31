@@ -5,13 +5,12 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
-import subprocess
 import time
 
 from fastapi.testclient import TestClient
 import pytest
 
-from conftest import FakeNavidrome, HEADERS, TOKEN, approve, submit, wait_for_operation
+from conftest import FakeNavidrome, HEADERS, TOKEN, approve, pcm, submit, tone, wait_for_operation
 from test_download_actions import FakeVmomo
 from musicops.api import create_app
 from musicops.approval_renderer import render_approval
@@ -50,18 +49,8 @@ def _sha256_json(value) -> str:
 
 
 def _audio_fixture(path: Path, frequency: int = 440) -> None:
-    subprocess.run(
-        [
-            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-            "-f", "lavfi", "-i", f"sine=frequency={frequency}:duration=0.3",
-            "-metadata", "title=Untrusted Download Title",
-            "-metadata", "artist=Untrusted Artist",
-            "-metadata", "comment=provider-private-comment",
-            "-metadata", "lyrics=[00:01.00]unreviewed lyrics",
-            str(path),
-        ],
-        check=True,
-    )
+    tone(path, frequency=frequency, duration=0.3, title="Untrusted Download Title", artist="Untrusted Artist",
+         comment="provider-private-comment", lyrics="[00:01.00]unreviewed lyrics")
 
 
 def test_identity_comparison_accepts_traditional_simplified_but_not_fuzzy_artist_matches():
@@ -241,11 +230,23 @@ def _app(tmp_path: Path, *, cover: bool = True, library_type=LibraryInspector, n
     return app, library_root, provider, navidrome
 
 
+def _completed(app, *, action, input, request_id, result):
+    # Historical evidence must never enter the live worker queue.
+    store = app.state.store
+    now = time.time()
+    with store._connect() as db:
+        db.execute("""INSERT INTO operations(id, action, status, input_json, result_json, request_id,
+                      created_at, updated_at, completed_at, payload_expires_at)
+                      VALUES (?, ?, 'succeeded', ?, ?, ?, ?, ?, ?, ?)""",
+                   ("op_" + request_id, action, json.dumps(input), json.dumps(result), request_id,
+                    now, now, now, now + store.payload_ttl_seconds))
+    return store.get_operation_by_request_id(request_id)
+
+
 def _seed_download(app, *, explicit: bool, candidate_artist: str = "Future", quality: str = "SQ") -> str:
     path = app.state.action_context.temporary_dir / ("source-explicit.flac" if explicit else "source.flac")
     _audio_fixture(path)
-    operation, _ = app.state.store.create_operation(action="download.fetch", input={}, request_id=f"seed-download-{explicit}")
-    app.state.store.finish(operation.id, status="succeeded", result={})
+    operation = _completed(app, action="download.fetch", input={}, request_id=f"seed-download-{explicit}", result={})
     data = path.read_bytes()
     record = app.state.store.create_temporary_file(
         kind="downloaded_audio",
@@ -314,14 +315,10 @@ def test_normalized_prepare_rejects_explicit_audio_only_source(tmp_path):
     )
     with TestClient(app) as client:
         metadata_operation_id = _metadata_fetch(client, provider)
-        search_operation, _ = app.state.store.create_operation(
+        search_operation = _completed(app,
             action="lyrics.search",
             input={"title": "Canonical Song"},
             request_id="audio-only-guard-lyrics-search-001",
-        )
-        app.state.store.finish(
-            search_operation.id,
-            status="succeeded",
             result={"ok": False, "candidates": [], "warnings": [{"code": "not_found"}]},
         )
         response = submit(client, "library.import.prepare", {
@@ -414,26 +411,12 @@ def _metadata_fetch(client, provider: MetadataProvider) -> str:
 
 def _translated_lyrics(app) -> dict:
     canonical = "[00:01.00]Hello\n[00:02.00]World"
-    fetch, _ = app.state.store.create_operation(
-        action="lyrics.fetch",
-        input={"provider": "lrclib", "provider_id": "1"},
-        request_id="lyrics-fetch-agent-0001",
-    )
-    app.state.store.finish(fetch.id, status="succeeded", result={
-        "provider": "lrclib",
-        "provider_id": "1",
-        "identity": {"title": "Canonical Song", "artist": "Future", "album": "Canonical Album"},
-        "canonical_lrc": canonical,
-    })
-    search, _ = app.state.store.create_operation(
-        action="lyrics.search",
-        input={"title": "Canonical Song", "artist": "Future", "album": "Canonical Album"},
-        request_id="lyrics-search-agent-0001",
-    )
-    app.state.store.finish(search.id, status="succeeded", result={"candidates": [{
-        "provider": "lrclib", "provider_id": "1", "title": "Canonical Song",
-        "artist": "Future", "album": "Canonical Album",
-    }]})
+    provider = {"provider": "lrclib", "provider_id": "1"}
+    identity = {"title": "Canonical Song", "artist": "Future", "album": "Canonical Album"}
+    fetch = _completed(app, action="lyrics.fetch", input=provider, request_id="lyrics-fetch-agent-0001",
+                       result={**provider, "identity": identity, "canonical_lrc": canonical})
+    search = _completed(app, action="lyrics.search", input=identity, request_id="lyrics-search-agent-0001",
+                        result={"candidates": [{**provider, **identity}]})
     return {
         "status": "translated",
         "source_operation_id": fetch.id,
@@ -500,14 +483,10 @@ def test_normalized_prepare_consumes_real_download_result(tmp_path):
 def _prepare_unavailable_explicit(client, app, provider: MetadataProvider, *, suffix: str, quality: str = "SQ"):
     source_id = _seed_download(app, explicit=True, quality=quality)
     metadata_operation_id = _metadata_fetch(client, provider)
-    search_operation, _ = app.state.store.create_operation(
+    search_operation = _completed(app,
         action="lyrics.search",
         input={"title": "Canonical Song"},
         request_id=f"empty-lyrics-search-{suffix}",
-    )
-    app.state.store.finish(
-        search_operation.id,
-        status="succeeded",
         result={"ok": False, "candidates": [], "warnings": [{"code": "not_found"}]},
     )
     response = submit(
@@ -589,12 +568,6 @@ def test_prepare_reuses_original_resources_and_publishes_with_one_write(tmp_path
     cover_digest = hashlib.sha256(png).hexdigest()
     audio_source = Path(app.state.store.get_temporary_file(source_id).path)
 
-    def pcm(path):
-        return subprocess.run(
-            ["ffmpeg", "-nostdin", "-v", "error", "-i", str(path), "-map", "0:a:0", "-f", "s16le", "-"],
-            check=True, capture_output=True,
-        ).stdout
-
     with TestClient(app) as client:
         source_pcm = pcm(audio_source)
         assert source_pcm != pcm(old)
@@ -627,8 +600,12 @@ def test_prepare_reuses_original_resources_and_publishes_with_one_write(tmp_path
         assert collision.status_code == 422 and collision.json()["detail"] == "replacement_decision_required"
         assert old.read_bytes() == before
         backup = library_root / "Original.mp3.flac"
-        preview = submit(client, "library.move", {"items": [{"file_path": target, "target_file_path": backup.name}]}, "preserve-move-preview")
-        assert approve(client, preview.json()["approval"]["approval_id"], "preserve-move-execute")["status"] == "succeeded"
+        preview = submit(client, "library.move", {"items": [
+            {"file_path": target, "target_file_path": backup.name},
+            {"file_path": "missing.flac", "target_file_path": "unrelated.flac"},
+        ]}, "preserve-move-preview")
+        move = approve(client, preview.json()["approval"]["approval_id"], "preserve-move-execute")
+        assert move["result"]["overall_status"] == "partial_success"
         assert not old.exists() and backup.read_bytes() == before
         preview = submit(client, "library.import", payload, "preserve-import-preview")
         approval_id = preview.json()["approval"]["approval_id"]
@@ -637,6 +614,7 @@ def test_prepare_reuses_original_resources_and_publishes_with_one_write(tmp_path
         published_op = approve(client, approval_id, "preserve-import-execute")
         assert published_op["status"] == "succeeded"
         point, = published_op["result"]["recovery_points"]
+        assert point["move_operation_id"] == move["operation_id"]
         assert point["backup_file_path"] == backup.name
         assert point["sha256"] == hashlib.sha256(before).hexdigest()
         assert published_op["result"]["comparisons"] == staged["result"]["comparisons"]
@@ -896,14 +874,10 @@ def test_unavailable_lyrics_warns_for_unfetched_compatible_candidate(tmp_path):
     source_id = _seed_download(app, explicit=True)
     with TestClient(app) as client:
         metadata_operation_id = _metadata_fetch(client, provider)
-        search_operation, _ = app.state.store.create_operation(
+        search_operation = _completed(app,
             action="lyrics.search",
             input={"title": "Canonical Song"},
             request_id="lyrics-candidate-evidence-0001",
-        )
-        app.state.store.finish(
-            search_operation.id,
-            status="succeeded",
             result={
                 "ok": True,
                 "candidates": [{
@@ -954,14 +928,10 @@ def test_agent_translation_failure_keeps_canonical_lyrics_and_review_warning(tmp
     }
     with TestClient(app) as client:
         metadata_operation_id = _metadata_fetch(client, provider)
-        fetch_operation, _ = app.state.store.create_operation(
+        fetch_operation = _completed(app,
             action="lyrics.fetch",
             input={"provider": "lrclib", "provider_id": "1"},
             request_id="canonical-lyrics-fetch-0001",
-        )
-        app.state.store.finish(
-            fetch_operation.id,
-            status="succeeded",
             result={
                 "ok": True,
                 "provider": "lrclib",

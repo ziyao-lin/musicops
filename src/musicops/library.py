@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Callable
 import hashlib
 import os
 from pathlib import Path, PureWindowsPath
@@ -348,7 +349,7 @@ class LibraryInspector:
                 directory_count += 1
                 excluded_directory_count += sum(name in _SEARCH_EXCLUDED_DIRECTORIES for name in directories)
                 directories[:] = sorted(
-                    name for name in directories if name not in _SEARCH_EXCLUDED_DIRECTORIES
+                    name for name in directories if name not in _SEARCH_EXCLUDED_DIRECTORIES and not name.startswith(".musicops-tags-")
                 )
                 for filename in sorted(filenames):
                     directory_entries_examined += 1
@@ -686,7 +687,7 @@ class LibraryInspector:
 
         paths: list[Path] = []
         for root, directories, filenames in os.walk(self.library_root, onerror=_record_traversal_error):
-            directories.sort()
+            directories[:] = sorted(d for d in directories if not d.startswith(".musicops-tags-"))
             filenames.sort()
             paths.extend(Path(root) / name for name in filenames)
 
@@ -1004,6 +1005,12 @@ class LibraryInspector:
         if "tag_fingerprints" in requested:
             try:
                 fingerprints["tag_fingerprints"] = tag_fingerprints(tags)
+                if "picture_fingerprints" in requested and audio_format == "flac":
+                    # Native picture blocks are not Vorbis comments. Keep duplicates
+                    # and descriptions even when the image format is not recognized.
+                    fingerprints["picture_fingerprints"] = [
+                        hashlib.sha256(pic.write()).hexdigest() for pic in audio.pictures
+                    ]
             except Exception as exc:
                 _warn(warnings, code="tag_inventory_incomplete", detail=type(exc).__name__)
 
@@ -1033,11 +1040,11 @@ class LibraryInspector:
         stat = resolved.stat()
         evidence = self.evidence_for_file(
             file_path,
-            include=_INVENTORY_FIELDS,
+            include=_INVENTORY_FIELDS | {"picture_fingerprints"},
         )
         return {
             "ok": bool(evidence.get("ok")),
-            **{key: evidence[key] for key in ("tag_fingerprints", "audio") if key in evidence},
+            **{key: evidence[key] for key in ("tag_fingerprints", "audio", "date_tags", "picture_fingerprints") if key in evidence},
             "file_path": file_path,
             "exists": True,
             "size": stat.st_size,
@@ -1057,6 +1064,7 @@ class LibraryInspector:
         cover_data: bytes,
         media_type: str,
         cover_sha256: str,
+        expected_sha256: str | None = None,
         apply: bool = True,
     ) -> dict[str, Any]:
         actual_sha256 = hashlib.sha256(cover_data).hexdigest()
@@ -1070,21 +1078,55 @@ class LibraryInspector:
             return {"ok": False, "file_path": file_path, "error_type": "missing_file", "before": before}
         if not apply:
             return {"ok": True, "applied": False, "file_path": file_path, "before": before}
-        resolved = self._resolve(file_path)
+        return self._checked_edit(before, expected_sha256, "cover", actual_sha256,
+                                  lambda path: _write_cover_tag(path, cover_data, media_type))
+
+    def _checked_edit(
+        self, before: dict, expected_sha256: str | None, kind: str, target: str | dict,
+        write: Callable[[Path], None],
+    ) -> dict:
+        """Verify the candidate, then publish only against the observed original."""
+        file_path = before["file_path"]
+        path = self._resolve(file_path)
+        result = {"file_path": file_path, "before": before, "ok": False,
+                  "verified": False, "applied": False, "warnings": []}
+        digest = before.get("sha256")
         try:
-            _write_cover_tag(resolved, cover_data, media_type)
+            if not digest or (expected_sha256 is not None and digest != expected_sha256):
+                raise ValueError("stale_approval")
+            with tempfile.TemporaryDirectory(prefix=".musicops-tags-", dir=path.parent) as directory:
+                staged = Path(directory) / path.name
+                shutil.copy2(path, staged)
+                if _sha256_file(staged) != digest:
+                    raise ValueError("stale_approval")
+                write(staged)
+                candidate = LibraryInspector(staged.parent).file_snapshot(staged.name)
+                diff = edit_diff(before, candidate)
+                if not _edit_matches(before, candidate, diff, kind, target):
+                    result["candidate_diff"] = diff
+                    raise ValueError(f"{kind}_readback_mismatch")
+                if self._resolve(file_path) != path or _sha256_file(path) != digest:
+                    raise ValueError("stale_approval")
+                _publish_edit(staged, path, digest, candidate["sha256"])
+                result["applied"] = True
+                after = self.file_snapshot(file_path)
+                result.update(after=after, resource_diff=edit_diff(before, after))
+                if (after.get("sha256") != candidate["sha256"]
+                        or not _edit_matches(before, after, result["resource_diff"], kind, target)):
+                    raise ValueError(f"{kind}_readback_mismatch")
+            result.update(ok=True, verified=True)
         except Exception as exc:
-            return {
-                "ok": False,
-                "file_path": file_path,
-                "error_type": exc.__class__.__name__,
-                "detail": str(exc),
-                "before": before,
-            }
-        after = self.file_snapshot(file_path)
-        verified = str((after.get("cover") or {}).get("sha256") or "") == actual_sha256
-        return {"ok": verified, "applied": verified, "verified": verified, "file_path": file_path, "before": before, "after": after,
-                "resource_diff": edit_diff(before, after)}
+            if result["applied"] or isinstance(exc, _RestoreFailed):
+                result["uncertain"] = True
+            code = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+            result.update(error_type=code.split(":")[0], detail=str(exc))
+            result["warnings"].append({"code": f"{kind}_write_failed", "detail": str(exc)})
+            if "after" not in result:
+                try:
+                    result["after"] = self.file_snapshot(file_path)
+                except OSError:
+                    result["after"] = None
+        return result
 
     def move_file(self, *, file_path: str, target_file_path: str) -> dict[str, Any]:
         source = self._resolve(file_path)
@@ -1095,7 +1137,12 @@ class LibraryInspector:
             return {"ok": False, "file_path": file_path, "target_file_path": target_file_path, "error_type": "target_exists"}
         before_sha256 = _sha256_file(source)
         target.parent.mkdir(parents=True, exist_ok=True)
-        os.replace(source, target)
+        # As with add_file, a competing arrival must not be overwritten.
+        try:
+            os.link(source, target)
+        except FileExistsError:
+            return {"ok": False, "file_path": file_path, "target_file_path": target_file_path, "error_type": "target_exists"}
+        source.unlink()
         verified = not source.exists() and target.is_file() and _sha256_file(target) == before_sha256
         return {"ok": verified, "verified": verified, "file_path": file_path, "target_file_path": target_file_path, "sha256": before_sha256}
 
@@ -1178,6 +1225,8 @@ class LibraryInspector:
         temporary_path = Path(temporary_name)
         try:
             shutil.copy2(source_path, temporary_path)
+            if _sha256_file(temporary_path) != source_sha256:
+                raise ValueError("source_hash_mismatch")
             _clear_all_tags(temporary_path)
             _write_metadata_fields(temporary_path, normalized)
             if lyrics:
@@ -1191,7 +1240,7 @@ class LibraryInspector:
                 include={"metadata", "audio", "lyrics_text", "cover_summary"},
             )
             actual_metadata = evidence.get("metadata") or {}
-            if not evidence.get("ok") or not _metadata_patch_verified(actual_metadata, normalized):
+            if not evidence.get("ok") or evidence.get("warnings") or not _metadata_patch_verified(actual_metadata, normalized):
                 return {
                     "ok": False,
                     "error_type": "staged_metadata_readback_mismatch",
@@ -1199,7 +1248,7 @@ class LibraryInspector:
                     "actual_metadata": actual_metadata,
                 }
             actual_lyrics = str((evidence.get("lyrics") or {}).get("text") or "")
-            if actual_lyrics != lyrics:
+            if actual_lyrics != lyrics or len(evidence["lyrics"]["choices"]) != int(bool(lyrics)):
                 return {
                     "ok": False,
                     "error_type": "staged_lyrics_readback_mismatch",
@@ -1221,7 +1270,7 @@ class LibraryInspector:
                         lyrics_semantics_audit["losses"].append({"attribute": key, "requested": requested, "actual": preserved.get(key), "format": suffix})
             cover = evidence.get("cover") or {}
             expected_cover_sha256 = hashlib.sha256(cover_data).hexdigest() if cover_data else ""
-            if bool(cover.get("present")) != bool(cover_data) or str(cover.get("sha256") or "") != expected_cover_sha256:
+            if cover.get("count") != int(bool(cover_data)) or str(cover.get("sha256") or "") != expected_cover_sha256:
                 return {
                     "ok": False,
                     "error_type": "staged_cover_readback_mismatch",
@@ -1365,107 +1414,31 @@ class LibraryInspector:
         lyrics_sha256: str,
         reason: str = "",
         apply: bool = True,
-        verify_exact: bool = False,
+        expected_sha256: str | None = None,
     ) -> dict[str, Any]:
-        warnings: list[dict[str, str]] = []
-        file_path = str(file_path or "")
-        reason = str(reason or "").strip()
-        lyrics = str(lyrics or "")
-        expected_hash = str(lyrics_sha256 or "").strip().lower()
         actual_hash = _sha256_text(lyrics)
-
-        if not expected_hash or expected_hash != actual_hash:
-            return _lyrics_write_error(
-                file_path=file_path,
-                reason=reason,
-                code="lyrics_hash_mismatch",
-                detail="lyrics_sha256 must match lyrics text",
-                warnings=[{"code": "lyrics_hash_mismatch", "detail": "lyrics_sha256 must match lyrics text"}],
-            )
-        try:
-            resolved = self._resolve(file_path)
-        except ValueError:
-            return _lyrics_write_error(
-                file_path=file_path,
-                reason=reason,
-                code="invalid_path",
-                detail="file_path must be relative and stay under library_root",
-                warnings=[{"code": "invalid_path", "detail": "file_path must be relative and stay under library_root"}],
-            )
-        before = self.evidence_for_file(file_path, include=_INVENTORY_FIELDS)
-        if not before.get("exists"):
-            return _lyrics_write_error(
-                file_path=file_path,
-                reason=reason,
-                code="missing_file",
-                detail=file_path,
-                before=before,
-                after=before,
-                warnings=[{"code": "missing_file", "detail": file_path}],
-            )
-
-        changes = [{
-            "file_path": file_path,
-            "field": "lyrics",
-            "current_sha256": str((before.get("lyrics") or {}).get("sha256") or ""),
-            "target_sha256": actual_hash,
-            "current_length": str((before.get("lyrics") or {}).get("length") or 0),
-            "target_length": str(len(lyrics)),
-        }]
-        if not apply:
-            return {
-                "ok": True,
-                "applied": False,
-                "verified": False,
-                "tag_verified": False,
-                "file_path": file_path,
-                "reason": reason,
-                "before": before,
-                "after": before,
-                "changes": changes,
-                "warnings": warnings,
-            }
-        try:
-            _write_lyrics_tag(resolved, lyrics)
-        except Exception as exc:
-            error_code = "unsupported_audio_format" if str(exc).startswith("unsupported_audio_format") else exc.__class__.__name__
-            return _lyrics_write_error(
-                file_path=file_path,
-                reason=reason,
-                code=error_code,
-                detail=f"{file_path}:{exc.__class__.__name__}:{exc}",
-                before=before,
-                after=before,
-                changes=changes,
-                warnings=[{"code": "lyrics_write_failed", "detail": f"{file_path}:{exc.__class__.__name__}:{exc}"}],
-            )
-        after_full = self.evidence_for_file(file_path, include=_INVENTORY_FIELDS, include_lyrics=True)
-        after_lyrics = after_full.get("lyrics") or {}
-        text = str(after_lyrics.get("text") or "")
-        tag_verified = bool(after_full.get("exists") and text == lyrics)
-        if verify_exact and tag_verified:
-            # Exact references must resolve back to the selected text, not merely
-            # to another frame hidden behind stale primary lyrics.
-            tag_verified = after_lyrics.get("sha256") == actual_hash and any(
-                choice.get("tag") == after_lyrics.get("source") and choice.get("sha256") == actual_hash
-                for choice in after_lyrics.get("choices", [])
-            )
-        after = _evidence_without_lyrics_text(after_full)
-        if not tag_verified:
-            warnings.append({"code": "lyrics_readback_mismatch", "detail": file_path})
-        return {
-            "ok": tag_verified,
-            "resource_diff": edit_diff(before, after),
-            "applied": tag_verified,
-            "verified": tag_verified,
-            "tag_verified": tag_verified,
-            "file_path": file_path,
-            "reason": reason,
-            "before": before,
-            "after": after,
-            "changes": changes,
-            "warnings": warnings,
-        }
+        before = self.file_snapshot(file_path)
+        row = {"file_path": file_path, "reason": reason.strip(), "before": before, "after": before,
+               "ok": False, "applied": False, "verified": False, "tag_verified": False,
+               "changes": [], "warnings": []}
+        if actual_hash != str(lyrics_sha256 or "").strip().lower():
+            code = "lyrics_hash_mismatch"
+        elif not before.get("exists"):
+            code = before.get("error_type", "missing_file")
+        else:
+            current = before["lyrics"]
+            row["changes"].append({
+                "file_path": file_path, "field": "lyrics",
+                "current_sha256": current.get("sha256") or "", "target_sha256": actual_hash,
+                "current_length": str(current.get("length") or 0), "target_length": str(len(lyrics)),
+            })
+            if not apply:
+                return {**row, "ok": True}
+            # The same exact-text postcondition applies to references and literals.
+            result = self._checked_edit(before, expected_sha256, "lyrics", actual_hash,
+                                        lambda path: _write_lyrics_tag(path, lyrics))
+            return {**row, **result, "tag_verified": result["verified"]}
+        return {**row, "error_type": code, "detail": code, "warnings": [{"code": code, "detail": file_path}]}
 
     def metadata_patch(self, *, patches: list[dict[str, Any]], apply: bool = True) -> dict[str, Any]:
         rows: list[dict[str, Any]] = []
@@ -1503,7 +1476,6 @@ class LibraryInspector:
         }
 
     def _metadata_patch_one(self, *, patch: dict[str, Any], apply: bool, index: int) -> dict[str, Any]:
-        warnings: list[dict[str, str]] = []
         file_path = str(patch.get("file_path") or "")
         fields = patch.get("fields") or {}
         reason = str(patch.get("reason") or "").strip()
@@ -1514,91 +1486,26 @@ class LibraryInspector:
             return _metadata_patch_error(index=index, file_path=file_path, code="unsupported_fields", detail=",".join(invalid_fields))
         if "release_date" in fields and not valid_release_date(fields["release_date"], allow_empty=True):
             return _metadata_patch_error(index=index, file_path=file_path, code="invalid_release_date", detail="Use YYYY, YYYY-MM, YYYY-MM-DD, or an empty string")
-        try:
-            resolved = self._resolve(file_path)
-        except ValueError:
-            return _metadata_patch_error(index=index, file_path=file_path, code="invalid_path", detail="file_path must be relative and stay under library_root")
-        before = self.evidence_for_file(file_path, include=_INVENTORY_FIELDS)
+        before = self.file_snapshot(file_path)
         if not before.get("exists"):
-            return {
-                "ok": False,
-                "verified": False,
-                "tag_verified": False,
-                "index": index,
-                "file_path": file_path,
-                "reason": reason,
-                "before": before,
-                "after": before,
-                "changes": [],
-                "warnings": [{"code": "missing_file", "detail": file_path}],
-                "error_type": "missing_file",
-            }
-        current_metadata = before.get("metadata") or {}
+            code = before.get("error_type", "missing_file")
+            return _metadata_patch_error(index=index, file_path=file_path, code=code, detail=file_path)
         if "release_date" in fields and not before.get("date_tags", {}).get("release_date", {}).get("writable"):
             return _metadata_patch_error(index=index, file_path=file_path, code="unsupported_release_date_format", detail="Only FLAC and existing ID3v2.4 MP3 support release_date")
-        normalized_fields = _normalize_patch_fields(fields)
-        changes = _metadata_patch_changes(file_path=file_path, before=current_metadata, target=normalized_fields)
+        target = _normalize_patch_fields(fields)
+        if before["format"] in {"m4a", "mp4", "aac"}:
+            for key in target.keys() & {"track_number", "track_total", "disc_number", "disc_total"}:
+                value = target[key]
+                if value and (not re.fullmatch(r"[0-9]{1,5}", value) or int(value) > 65535):
+                    return _metadata_patch_error(index=index, file_path=file_path, code="invalid_position", detail=key)
+                target[key] = str(int(value)) if value and int(value) else ""
+        row = {"index": index, "file_path": file_path, "reason": reason, "before": before,
+               "changes": _metadata_patch_changes(file_path=file_path, before=before["metadata"], target=target)}
         if not apply:
-            return {
-                "ok": True,
-                "verified": False,
-                "tag_verified": False,
-                "index": index,
-                "file_path": file_path,
-                "reason": reason,
-                "before": before,
-                "after": before,
-                "changes": changes,
-                "warnings": warnings,
-            }
-        try:
-            if "release_date" in normalized_fields:
-                # Verify a same-filesystem copy before replacing the library entry.
-                with tempfile.TemporaryDirectory(prefix=".musicops-tags-", dir=resolved.parent) as directory:
-                    copy = Path(directory) / resolved.name
-                    shutil.copy2(resolved, copy)
-                    if os.name == "posix":
-                        original, staged = resolved.stat(), copy.stat()
-                        if (original.st_uid, original.st_gid) != (staged.st_uid, staged.st_gid):
-                            os.chown(copy, original.st_uid, original.st_gid)
-                    _write_metadata_fields(copy, normalized_fields)
-                    after = LibraryInspector(copy.parent).evidence_for_file(copy.name)
-                    if not after.get("ok") or not _metadata_patch_verified(after.get("metadata") or {}, normalized_fields):
-                        raise ValueError("metadata_readback_mismatch")
-                    os.replace(copy, resolved)
-            else:
-                _write_metadata_fields(resolved, normalized_fields)
-        except Exception as exc:
-            return {
-                "ok": False,
-                "verified": False,
-                "tag_verified": False,
-                "index": index,
-                "file_path": file_path,
-                "reason": reason,
-                "before": before,
-                "after": before,
-                "changes": changes,
-                "warnings": [{"code": "metadata_write_failed", "detail": f"{file_path}:{exc.__class__.__name__}:{exc}"}],
-                "error_type": exc.__class__.__name__,
-            }
-        after = self.evidence_for_file(file_path, include=_INVENTORY_FIELDS)
-        verified = _metadata_patch_verified(after.get("metadata") or {}, normalized_fields)
-        if not verified:
-            warnings.append({"code": "metadata_readback_mismatch", "detail": file_path})
-        return {
-            "ok": verified,
-            "verified": verified,
-            "tag_verified": verified,
-            "resource_diff": edit_diff(before, after),
-            "index": index,
-            "file_path": file_path,
-            "reason": reason,
-            "before": before,
-            "after": after,
-            "changes": changes,
-            "warnings": warnings,
-        }
+            return {**row, "ok": True, "verified": False, "tag_verified": False, "after": before, "warnings": []}
+        result = self._checked_edit(before, patch.get("expected_sha256"), "metadata", target,
+                                    lambda path: _write_metadata_fields(path, target))
+        return {**row, **result, "tag_verified": result["verified"]}
 
 
 def _stringify(value: Any) -> str:
@@ -1764,31 +1671,93 @@ def _metadata_patch_error(*, index: int, file_path: str, code: str, detail: str)
     }
 
 
-def _lyrics_write_error(
-    *,
-    file_path: str,
-    reason: str,
-    code: str,
-    detail: str,
-    before: dict[str, Any] | None = None,
-    after: dict[str, Any] | None = None,
-    changes: list[dict[str, str]] | None = None,
-    warnings: list[dict[str, str]] | None = None,
-) -> dict[str, Any]:
-    return {
-        "ok": False,
-        "applied": False,
-        "verified": False,
-        "tag_verified": False,
-        "file_path": file_path,
-        "reason": reason,
-        "before": before,
-        "after": after,
-        "changes": changes or [],
-        "warnings": warnings or [{"code": code, "detail": detail}],
-        "error_type": code,
-        "detail": detail,
-    }
+def _edit_matches(before: dict, after: dict, diff: dict, kind: str, target: str | dict) -> bool:
+    if diff["status"] != "observed":
+        return False
+    fmt = before["format"]
+    if kind != "cover" and before.get("picture_fingerprints") != after.get("picture_fingerprints"):
+        return False
+    if kind == "metadata":
+        if not _metadata_patch_verified(after["metadata"], {**before["metadata"], **target}):
+            return False
+        allowed = _metadata_tags(fmt, target)
+    else:
+        resource = after[kind]
+        if resource.get("sha256") != target:
+            return False
+        if kind == "lyrics":
+            if not any(c["tag"] == resource["source"] and c["sha256"] == target for c in resource["choices"]):
+                return False
+            allowed = {"lyrics"} if fmt in {"flac", "ogg", "opus"} else {"©lyr"}
+        else:
+            allowed = {"covr"} if fmt in {"m4a", "mp4", "aac"} else set()
+    for status in ("added", "lost", "modified"):
+        for change in diff[status]:
+            if change["resource"] == kind:
+                continue
+            if change["resource"] != "tags":
+                return False
+            key = change["key"]
+            if fmt == "mp3" and ((kind == "lyrics" and _is_lyrics_text_tag(key))
+                                 or (kind == "cover" and key.startswith("APIC:"))):
+                continue
+            if key not in allowed:
+                return False
+    return True
+
+
+class _RestoreFailed(OSError):
+    """The original bytes are retained for recovery, but the live file is uncertain."""
+
+
+def _copy_back(staged: Path, path: Path, original_hash: str, staged_hash: str) -> None:
+    # The runtime can write foreign-owned files but lacks CAP_CHOWN. Preserve
+    # the inode; don't truncate before verifying a durable, private rollback copy.
+    fd, name = tempfile.mkstemp(prefix=".musicops-backup-", dir=path.parent)
+    backup = Path(name)
+    keep = False
+    try:
+        with os.fdopen(fd, "wb") as out, path.open("rb") as src:
+            shutil.copyfileobj(src, out)
+            out.flush()
+            os.fsync(out.fileno())
+        if _sha256_file(backup) != original_hash or _sha256_file(path) != original_hash:
+            raise ValueError("stale_approval")
+        with path.open("r+b") as dest:
+            def install(source: Path, digest: str) -> None:
+                dest.seek(0)
+                with source.open("rb") as src:
+                    shutil.copyfileobj(src, dest)
+                dest.truncate()
+                dest.flush()
+                os.fsync(dest.fileno())
+                if _sha256_file(path) != digest:
+                    raise OSError("edit_copy_mismatch")
+
+            try:
+                install(staged, staged_hash)
+            except Exception:
+                try:
+                    install(backup, original_hash)
+                except Exception as exc:
+                    keep = True
+                    raise _RestoreFailed(f"restore_failed:{backup.name}") from exc
+                raise
+    finally:
+        if not keep:
+            backup.unlink(missing_ok=True)
+
+
+def _publish_edit(staged: Path, path: Path, original_hash: str, staged_hash: str) -> None:
+    original, new = path.stat(), staged.stat()
+    if os.name == "posix" and (original.st_uid, original.st_gid) != (new.st_uid, new.st_gid):
+        try:
+            os.chown(staged, original.st_uid, original.st_gid)
+        except PermissionError:
+            if original.st_nlink != 1:
+                raise
+            return _copy_back(staged, path, original_hash, staged_hash)
+    os.replace(staged, path)
 
 
 def _sha256_text(text: str) -> str:
@@ -1803,23 +1772,9 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _evidence_without_lyrics_text(evidence: dict[str, Any]) -> dict[str, Any]:
-    payload = dict(evidence)
-    lyrics = dict(payload.get("lyrics") or {})
-    text = lyrics.pop("text", None)
-    if text is not None:
-        lyrics["sha256"] = _sha256_text(str(text))
-    payload["lyrics"] = lyrics
-    return payload
-
-
 def _normalize_patch_fields(fields: dict[str, Any]) -> dict[str, str]:
-    normalized: dict[str, str] = {}
-    for key, value in fields.items():
-        if key not in ALLOWED_METADATA_PATCH_FIELDS:
-            continue
-        normalized[key] = str(value or "").strip()
-    return normalized
+    return {key: str(value if value is not None else "").strip()
+            for key, value in fields.items() if key in ALLOWED_METADATA_PATCH_FIELDS}
 
 
 def _metadata_patch_changes(*, file_path: str, before: dict[str, Any], target: dict[str, str]) -> list[dict[str, str]]:
@@ -1832,10 +1787,7 @@ def _metadata_patch_changes(*, file_path: str, before: dict[str, Any], target: d
 
 
 def _metadata_patch_verified(metadata: dict[str, Any], target: dict[str, str]) -> bool:
-    for field, target_value in target.items():
-        if str(metadata.get(field) or "") != target_value:
-            return False
-    return True
+    return metadata == {key: value for key, value in target.items() if value}
 
 
 def _lyrics_quality(text: str, *, max_lines: int = 12) -> dict[str, Any]:
@@ -1890,38 +1842,70 @@ def _norm_metadata_value(value: Any) -> str:
     return " ".join(str(value or "").strip().casefold().split())
 
 
-def _position_pair(fields: dict[str, str], current_key: str, total_key: str) -> str | None:
-    current = fields.get(current_key)
-    total = fields.get(total_key)
-    if current is None and total is None:
-        return None
-    current_text = str(current or "").strip()
-    total_text = str(total or "").strip()
-    if total_text:
-        return f"{current_text}/{total_text}"
-    return current_text
+_POSITIONS = (("track_number", "track_total"), ("disc_number", "disc_total"))
 
 
-def _position_tuple(fields: dict[str, str], current_key: str, total_key: str) -> tuple[int, int] | None:
-    current = fields.get(current_key)
-    total = fields.get(total_key)
-    if current is None and total is None:
-        return None
-    return (_safe_int(current) or 0, _safe_int(total) or 0)
+def _metadata_tags(fmt: str, fields: dict[str, str]) -> set[str]:
+    """Physical write set. A shared frame is not permission to edit both logical fields."""
+    aliases = _TAG_ALIASES_BY_FORMAT[fmt]
+    keys = {aliases[field][0] for field in fields if field in aliases}
+    for number, total in _POSITIONS:
+        if total in fields:
+            # FLAC may carry a packed number/total in addition to discrete tags.
+            keys.add(aliases[number][0])
+    if fmt == "flac" and "album_artist" in fields:
+        keys.add("album_artist")
+    return keys
 
 
 def _write_metadata_fields(path: Path, fields: dict[str, str]) -> None:
-    suffix = path.suffix.lower()
-    if suffix == ".mp3":
-        _write_mp3_metadata(path, fields)
-        return
-    if suffix == ".flac":
-        _write_flac_metadata(path, fields)
-        return
-    if suffix in {".m4a", ".mp4", ".aac"}:
-        _write_mp4_metadata(path, fields)
-        return
-    raise ValueError(f"unsupported_audio_format:{suffix}")
+    fmt = path.suffix.lower()[1:]
+    if fmt not in {"flac", "mp3", "m4a", "mp4", "aac"}:
+        raise ValueError(f"unsupported_audio_format:{path.suffix}")
+    audio = MutagenFile(path.as_posix(), easy=False)
+    if audio is None:
+        raise ValueError("unsupported_audio")
+    if audio.tags is None:
+        audio.add_tags()
+    tags = audio.tags
+    names = _TAG_ALIASES_BY_FORMAT[fmt]
+    updates = dict(fields)
+    for number, total in _POSITIONS:
+        if number not in fields and total not in fields:
+            continue
+        key = names[number][0]
+        raw = tags.get(key)
+        current, count = _split_position_total(raw) if raw else ("", "")
+        if fmt == "flac" and not count:
+            continue
+        # Never synthesize an absent half from the patch alone. For packed
+        # Vorbis comments keep the packed total in sync with a discrete edit.
+        current = updates.pop(number, current)
+        count = fields.get(total, count)
+        if fmt != "flac":
+            updates.pop(total, None)
+        if not current and not count:
+            if key in tags:
+                del tags[key]
+        elif fmt in {"mp3", "flac"}:
+            updates[number] = f"{current}/{count}" if count else current
+        else:
+            tags[key] = [(int(current or 0), int(count or 0))]
+
+    frames = {frame.__name__: frame for frame in (TIT2, TPE1, TALB, TPE2, TDRC, TDRL, TRCK, TPOS)}
+    for field, value in updates.items():
+        key = names[field][0]
+        if fmt == "mp3" and field == "release_date" and tags.version[:2] != (2, 4):
+            raise ValueError("release_date_requires_id3v24")
+        if fmt == "mp3" and value:
+            tags.add(frames[key](encoding=3, text=value))
+            continue
+        for name in names[field] if fmt == "flac" and field == "album_artist" else [key]:
+            if value:
+                tags[name] = [value]
+            elif name in tags:
+                del tags[name]
+    audio.save()
 
 
 def _clear_all_tags(path: Path) -> None:
@@ -2095,106 +2079,6 @@ def _write_mp4_lyrics(path: Path, lyrics: str) -> None:
         raise RuntimeError("mutagen_writer_unavailable")
     audio = MP4(path.as_posix())
     audio["\xa9lyr"] = [lyrics]
-    audio.save()
-
-
-def _write_mp3_metadata(path: Path, fields: dict[str, str]) -> None:
-    if MutagenFile is None:
-        raise RuntimeError("mutagen_writer_unavailable")
-    audio = MutagenFile(path.as_posix(), easy=False)
-    if audio is None:
-        raise ValueError("unsupported_audio")
-    if audio.tags is None:
-        audio.add_tags()
-    class _MinimalFrame:
-        def __init__(self, frame_id: str, text: str):
-            self.FrameID = frame_id
-            self.text = [text]
-
-        def __str__(self) -> str:
-            return str(self.text[0] if self.text else "")
-
-    def make_frame(frame_type: Any, frame_id: str, text: str) -> Any:
-        if frame_type is not None:
-            return frame_type(encoding=3, text=text)
-        return _MinimalFrame(frame_id, text)
-
-    scalar_frames = {
-        "title": (TIT2, "TIT2"),
-        "artist": (TPE1, "TPE1"),
-        "album": (TALB, "TALB"),
-        "album_artist": (TPE2, "TPE2"),
-        "date": (TDRC, "TDRC"),
-    }
-    for field, (frame_type, frame_id) in scalar_frames.items():
-        if field in fields:
-            audio.tags.add(make_frame(frame_type, frame_id, fields[field]))
-    if "release_date" in fields:
-        if getattr(audio.tags, "version", ())[:2] != (2, 4):
-            raise ValueError("release_date_requires_id3v24")
-        frame_id = DATE_TAGS["mp3"]["release_date"]
-        if fields["release_date"]:
-            audio.tags.add(make_frame(TDRL, frame_id, fields["release_date"]))
-        else:
-            audio.tags.delall(frame_id)
-    track_pair = _position_pair(fields, "track_number", "track_total")
-    if track_pair is not None:
-        audio.tags.add(make_frame(TRCK, "TRCK", track_pair))
-    disc_pair = _position_pair(fields, "disc_number", "disc_total")
-    if disc_pair is not None:
-        audio.tags.add(make_frame(TPOS, "TPOS", disc_pair))
-    audio.save()
-
-
-def _write_flac_metadata(path: Path, fields: dict[str, str]) -> None:
-    if FLAC is None:
-        raise RuntimeError("mutagen_writer_unavailable")
-    audio = FLAC(path.as_posix())
-    mapping = {
-        "title": "title",
-        "artist": "artist",
-        "album": "album",
-        "album_artist": "albumartist",
-        "date": "date",
-        "track_number": "tracknumber",
-        "track_total": "tracktotal",
-        "disc_number": "discnumber",
-        "disc_total": "disctotal",
-    }
-    for field, tag_key in mapping.items():
-        if field in fields:
-            audio[tag_key] = fields[field]
-            if field == "album_artist":
-                audio["album_artist"] = fields[field]
-    if "release_date" in fields:
-        tag_key = DATE_TAGS["flac"]["release_date"].lower()
-        if fields["release_date"]:
-            audio[tag_key] = fields["release_date"]
-        elif tag_key in audio:
-            del audio[tag_key]
-    audio.save()
-
-
-def _write_mp4_metadata(path: Path, fields: dict[str, str]) -> None:
-    if MP4 is None:
-        raise RuntimeError("mutagen_writer_unavailable")
-    audio = MP4(path.as_posix())
-    scalar_atoms = {
-        "title": "\xa9nam",
-        "artist": "\xa9ART",
-        "album": "\xa9alb",
-        "album_artist": "aART",
-        "date": "\xa9day",
-    }
-    for field, atom in scalar_atoms.items():
-        if field in fields:
-            audio[atom] = [fields[field]]
-    track_tuple = _position_tuple(fields, "track_number", "track_total")
-    if track_tuple is not None:
-        audio["trkn"] = [track_tuple]
-    disc_tuple = _position_tuple(fields, "disc_number", "disc_total")
-    if disc_tuple is not None:
-        audio["disk"] = [disc_tuple]
     audio.save()
 
 

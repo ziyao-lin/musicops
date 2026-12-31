@@ -11,7 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 from mutagen.flac import FLAC, Picture
 
-from conftest import HEADERS, TOKEN, approve, submit, wait_for_operation
+from conftest import HEADERS, TOKEN, approve, submit, tone, wait_for_operation
 from musicops.actions import _canonical_json
 from musicops.api import create_app
 from musicops.library import LibraryInspector
@@ -34,10 +34,7 @@ def files(tmp_path):
     music = tmp_path / "music"
     music.mkdir()
     source, target = music / "Track - Band.flac", music / "Target.flac"
-    subprocess.run(
-        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
-         "sine=frequency=1000:duration=0.1", str(source)], check=True,
-    )
+    tone(source, frequency=1000)
     shutil.copyfile(source, target)
     audio = FLAC(source)
     audio.update({"title": "Track", "artist": ["Band", "Guest"], "album": "Record", "tracknumber": "01",
@@ -200,10 +197,7 @@ def test_default_lyrics_projection_resource_write_and_readback_with_real_audio(t
     music = tmp_path / "music"
     music.mkdir()
     target = music / f"Temporary.{suffix}"
-    subprocess.run(
-        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
-         "sine=frequency=440:duration=0.2", str(target)], check=True,
-    )
+    tone(target, duration=0.2)
     if suffix == "flac":
         audio = FLAC(target)
         audio.update({"title": "Temporary", "artist": ["Fixture Artist"], "album": "Fixture Album"})

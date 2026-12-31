@@ -2,12 +2,25 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+import subprocess
 import time
 from typing import Any
 
 
 TOKEN = "test-token"
 HEADERS = {"Authorization": f"Bearer {TOKEN}"}
+
+
+def tone(path: Path, *, frequency=440, duration=0.1, **metadata) -> Path:
+    tags = [arg for key, value in metadata.items() for arg in ("-metadata", f"{key}={value}")]
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    f"sine=frequency={frequency}:duration={duration}", *tags, str(path)], check=True)
+    return path
+
+
+def pcm(path: Path) -> bytes:
+    return subprocess.check_output(
+        ["ffmpeg", "-nostdin", "-v", "error", "-i", str(path), "-map", "0:a:0", "-f", "s16le", "-"])
 
 
 def wait_for_operation(client, operation_id: str, *, timeout: float = 5.0) -> dict[str, Any]:

@@ -15,6 +15,10 @@ MAX_WAIT_SECONDS = 20
 # These conditions span fields or nested payloads. Keep them discoverable on both
 # views without changing the versioned V8 input schemas.
 RULES = {
+    "library.update_metadata": {
+        "invalid_metadata_value": (["patches.fields"],
+            "Use text or integers. Omitted fields (including paired positions) are preserved; empty text clears a field."),
+    },
     "library.read": {
         "library_read_requires_exactly_one_identity": (["file_path", "index_song_id", "source"],
             "Choose one: live relative path, song ID, or source {operation_id, member}. Never use an index path as proof."),
@@ -38,7 +42,8 @@ RULES = {
     },
 }
 for action in ("library.update_metadata", "library.update_cover", "library.update_lyrics"):
-    RULES[action] = {"library_mutation_requires_path_or_target": (["file_path", "target"], "Choose one relative path or verified search target per item.")}
+    RULES.setdefault(action, {})["library_mutation_requires_path_or_target"] = (
+        ["file_path", "target"], "Choose one relative path or verified search target per item.")
 RULES["library.update_cover"]["cover_source_is_exclusive"] = (["cover_source", "cover_base64", "media_type", "cover_sha256"], "Use cover_source alone or all three inline fields.")
 RULES["library.update_lyrics"]["lyrics_update_payload_must_be_exactly_one_mode"] = (["lyrics", "lyrics_source", "source_operation_id"], "Choose literal text, a bound resource or a translation payload, not a mixture.")
 RULES["library.update_metadata"]["metadata_source_fields_overlap_literal_fields"] = (["metadata_source", "fields"], "Select disjoint source and literal fields.")
