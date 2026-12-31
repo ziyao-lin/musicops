@@ -44,7 +44,9 @@ def test_selector_parity_and_omitted_resources(tmp_path):
             assert data["lyrics"]["sha256"] == hashlib.sha256(b"fixture text").hexdigest()
             assert "text" not in data["lyrics"] and data["lyrics"]["status"] == "present"
             assert data["cover"]["status"] == "absent"
-            narrow = read(client, f"only-audio-{i}", include=["metadata", "audio"], **selector)["result"]
+            narrow_op = read(client, f"only-audio-{i}", include=["metadata", "audio"], **selector)
+            assert "歌词未请求" in narrow_op["summary"] and "封面未请求" in narrow_op["summary"]
+            narrow = narrow_op["result"]
             for key in ("lyrics", "cover"):
                 assert narrow[key] == {"requested": False, "status": "not_requested"}
         missing = read(client, "missing-exact-1", file_path="no.flac")["result"]

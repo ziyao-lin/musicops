@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import wave
 from typing import Any
 
 import httpx
@@ -50,28 +51,34 @@ def run_remote_clip_stt(audio_path: Path, payload: dict[str, Any]) -> dict[str, 
         if not markers:
             start_seconds = max(0.0, float(payload.get("start_seconds") or 0.0))
             end_seconds = payload.get("end_seconds")
-            duration_seconds = (
-                max(0.5, float(end_seconds) - start_seconds)
-                if end_seconds is not None
-                else max(0.5, float(payload.get("duration_seconds") or 15.0))
-            )
+            duration_seconds = (float(end_seconds) - start_seconds if end_seconds is not None
+                                else float(payload.get("duration_seconds") or 15.0))
             markers = [{
                 "marker_id": "clip-1",
                 "start_seconds": start_seconds,
-                "duration_seconds": min(60.0, duration_seconds),
+                "duration_seconds": duration_seconds,
             }]
         for marker in markers:
-            marker_id = str(marker.get("marker_id") or "")
             start_seconds = max(0.0, float(marker.get("start_seconds") or 0.0))
-            duration_seconds = min(15.0, max(0.5, float(marker.get("duration_seconds") or 4.5)))
-            clip_path = Path(temporary_dir) / f"{marker_id or len(evidence)}.wav"
+            requested = float(marker.get("duration_seconds", 4.5))
+            limit = 15.0 if purpose == "masked_lyrics_stt" or payload.get("markers") else 60.0
+            duration_seconds = min(limit, requested)
+            clip_path = Path(temporary_dir) / f"clip-{len(evidence) + 1}.wav"
+            marker = {**marker, "start_seconds": start_seconds, "requested_duration_seconds": requested,
+                      "duration_seconds": None, "end_seconds": None}
             command = [
                 "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-                "-ss", f"{start_seconds:.3f}", "-t", f"{duration_seconds:.3f}",
-                "-i", str(audio_path), "-ac", "1", "-ar", "16000", str(clip_path),
+                "-ss", f"{start_seconds:.6f}", "-i", str(audio_path), "-t", f"{duration_seconds:.6f}",
+                "-ac", "1", "-ar", "16000", str(clip_path),
             ]
             try:
                 subprocess.run(command, check=True, capture_output=True, text=True, timeout=60)
+                with wave.open(str(clip_path)) as wav:
+                    actual = wav.getnframes() / wav.getframerate()
+                marker.update(duration_seconds=actual, end_seconds=start_seconds + actual)
+                if not actual:
+                    raise ValueError("empty_audio_clip")
+                marker["clip_sha256"] = _sha256_file(clip_path)
                 with clip_path.open("rb") as clip:
                     response = httpx.post(
                         endpoint,
@@ -90,7 +97,6 @@ def run_remote_clip_stt(audio_path: Path, payload: dict[str, Any]) -> dict[str, 
                     "provider": "openai_compatible_stt",
                     "model": model,
                     "audio_sha256": audio_sha256,
-                    "clip_sha256": _sha256_file(clip_path),
                     "error": "" if transcript else "empty_transcript",
                 }))
             except Exception as exc:
@@ -102,7 +108,7 @@ def run_remote_clip_stt(audio_path: Path, payload: dict[str, Any]) -> dict[str, 
                     "provider": "openai_compatible_stt",
                     "model": model,
                     "audio_sha256": audio_sha256,
-                    "error": f"{exc.__class__.__name__}:{exc}",
+                    "error": "empty_audio_clip" if marker["duration_seconds"] == 0 else type(exc).__name__,
                 }))
 
     succeeded = sum(item.get("status") == "succeeded" for item in evidence)

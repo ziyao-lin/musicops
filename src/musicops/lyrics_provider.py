@@ -63,7 +63,8 @@ class LyricsProviderClient:
                 break
 
         return {
-            "ok": bool(candidates),
+            # A successful empty response is not an outage or a reason to retry.
+            "ok": bool(provider_candidates),
             "query": {"title": title, "artist": artist, "album": album},
             "quality": quality,
             "providers": providers,

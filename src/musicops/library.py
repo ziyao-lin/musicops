@@ -1659,6 +1659,7 @@ def _safe_int(value: Any) -> int | None:
 def _metadata_patch_error(*, index: int, file_path: str, code: str, detail: str) -> dict[str, Any]:
     return {
         "ok": False,
+        "applied": False,
         "verified": False,
         "tag_verified": False,
         "index": index,

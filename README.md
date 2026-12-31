@@ -4,10 +4,8 @@ MusicOps is the Yggdrasil-side control plane for an authorized personal music
 library. It owns all library reads and writes, downloads, lyrics, translation,
 STT, temporary files, approvals, the operation ledger, and Navidrome checks.
 
-Client machines do not install a Python client or CLI. Agents use the public
-HTTPS endpoint with `curl`/ `jq`, and keep the single bearer token in
-Bitwarden. No endpoint accepts file uploads; paths refer to the Yggdrasil
-library.
+Use the enrolled HTTPS client for the current environment. No endpoint accepts
+file uploads; paths refer to the server library.
 
 ## HTTP Surface
 
@@ -17,6 +15,15 @@ actions and follow their full links for nested definitions. The execution
 topic covers submission, observation, recovery and approval. The original
 `GET /protocol` still supplies the integrated protocol and links to start.
 Guidance and owner preferences do not grant permission or override live policy.
+Optional server setting `MUSICOPS_HELP_FILE` points to a private, read-only UTF-8
+JSON object mapping topic names to advice strings. Keep it outside the repository,
+image and public endpoints. Loaded at startup, served only on the corresponding
+authenticated topics; invalid configuration fails startup. Omit for generic help.
+
+Operation and batch item `summary` fields explain retained evidence, not new live
+checks. In particular, check `results[].index` even for failed or uncertain batches;
+an accepted scan does not verify visibility. Use the original operation or request
+ID after disconnect. Discovery examples are illustrative, not authorization.
 
 ```text
 GET  /health/live
